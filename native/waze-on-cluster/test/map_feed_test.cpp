@@ -60,17 +60,39 @@
  *   host's rect with the host's part of the picture, its own slot released;
  *   hidden by the host, no layer and nothing sent; shown again; the host
  *   gone, back on its own target; no part asked of the decoder (by default);
+ *   a host whose place cannot be drawn (its part misses the map, its rect
+ *   too small): on its own target instead;
+ * - unseen (unseen_map): parked behind the stock map no frame reaches the
+ *   renderer, a repeat a second keeps the layer (every quarter of stall_ms
+ *   at the smallest), never stalling it; seen again, the newest picture is
+ *   the first written, never one sent as the slot was taken or held, then
+ *   every frame; under an
+ *   exclusive alert, still written, seen; hidden by a scene host, unseen;
+ *   MapFeeds unseen only while every feed is (the HUD giving way to BMW's
+ *   lists, also once resized), each unseen feed sending and scaling once a second beside a
+ *   seen one;
+ * - hosted by a theme's layers, no scene (layers_hosting): in the panel at
+ *   the host's rect, its layer marked as the hosted map and so under the
+ *   theme's layers; back on its own target while
+ *   they are hidden, with shown 0 and once the theme is gone; with shown 0
+ *   and hide, hidden: no layer, unseen;
  * - the cluster's map hosted (hosted_wake): a frame with the scaling worker
  *   wakes the service's loop to take it, and its part is drawn;
  * - hosted with hosted_vpp_scale (vpp_hosting): the host's part asked of the
  *   decoder at the size it is shown at, a whole frame meanwhile scaled by
  *   the worker, a VPP-made one sent as it is, one of another part dropped,
- *   the host's move asking for its new part, the host gone, none;
+ *   the host's move asking for its new part, the panel taken (unseen:
+ *   parts held, the loop not woken for them) and back (the newest part),
+ *   the host gone, none;
  * - always_packed (always_packed_map): 0, the layer without always_packed and a still
  *   map exact; 1, every update packed, a still map's too, never exact; with
  *   hosted_vpp_scale the VPP-made part packed; a host's part not a multiple
  *   of 4 high as with 0, shown; cluster-render upgraded or downgraded under
- *   the feed, the layer made again for it (renderer_changed). */
+ *   the feed, the layer made again for it (renderer_changed), and for fresh_ms
+ *   (renderer_fresh_changed);
+ * - the HUD's size changing in the hello (cluster-render's HUD found to be
+ *   the F Series one): the layer made again inside the new size, and left
+ *   as it is when a hello has the same size (renderer_hud_resized). */
 #include <poll.h>
 #include <signal.h>
 #include <sys/socket.h>
@@ -79,6 +101,7 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <cstdlib>
 #include <fstream>
 #include <cstdio>
 #include <memory>
@@ -110,13 +133,10 @@ static void ok(const char *name, bool cond)
 static int rigs;
 static const uint64_t kBox = 0x01000310, kGuide = 0x010004f1;
 
-/* The feed's worker is still scaling a frame, or has one to take: the feed
- * then asks to be woken in kScaleWaitMs however much later it is asked,
- * while a frame due in kScaleWaitMs asks for a millisecond less a
- * millisecond later. */
-template <class Feed> static bool scaling(const Feed &feed, int64_t now)
+/* The feed's worker is still scaling a frame, or has one to take. */
+template <class Feed> static bool scaling(const Feed &feed, int64_t)
 {
-    return feed.wake_in_ms(now) == MapFeed::kScaleWaitMs && feed.wake_in_ms(now + 1) == MapFeed::kScaleWaitMs;
+    return feed.scaling_busy();
 }
 
 struct Rig {
@@ -160,7 +180,7 @@ struct Rig {
         g.name = "guide_0x105"; g.slot = 0x105; g.scene_id = kGuide; g.width = g.height = 16; g.linger_ms = 0;
         g.take_over_stock = true; g.follows = "map"; g.take_over_contents = {kBox};
         u.name = "hud"; u.slot = 0x323; u.scene_id = 0x01000400; u.width = 800; u.height = 480; u.linger_ms = 3000;
-        u.yield_slots = {0x322};   /* as cluster-render.conf ships it */
+        u.yield_slots = {0x321, 0x322};   /* as cluster-render.conf ships it */
         u.yield_ms = 1500;
         sc.targets = {m, p};
         if (hud)
@@ -430,6 +450,31 @@ static void show_off()
     pump(2000, &f3);
     ok("Off then both: both back with the next frame", map_up() && status_of(0x323, kHud) == 1 && shown("map", f3) &&
                                                          feeds.status("decode").hud_state == "showing");
+
+    /* BMW's own route: both off as with Off, the settings kept; after, both back */
+    feeds.set_bmw_route(true);
+    pump(5000, &f1);
+    st = feeds.status("decode");
+    ok("BMW's route: no feed or layer, the slots and the hold released, the stock map and box back, the settings kept",
+       !feeds.cluster() && !feeds.hud_feed() && layers() == 0 && !feeds.wants_frames() && stock_back() && st.state == "off" &&
+           st.hud_state == "off" && st.cluster && st.hud && st.bmw_route);
+    feeds.set_cluster(true);
+    feeds.set_hud(true);
+    pump(2000, &f2);
+    ok("BMW's route: the app's settings sent again keep the map away",
+       !feeds.cluster() && !feeds.hud_feed() && layers() == 0 && stock_back());
+    feeds.set_bmw_route(false);
+    pump(2000, &f3);
+    st = feeds.status("decode");
+    ok("BMW's route ended: both back with the next frame", map_up() && status_of(0x323, kHud) == 1 && shown("map", f3) &&
+                                                             st.hud_state == "showing" && !st.bmw_route);
+    feeds.set_hud(false);
+    feeds.set_bmw_route(true);
+    feeds.set_cluster(false);
+    feeds.set_bmw_route(false);
+    pump(5000, &f1);
+    ok("Off chosen during BMW's route: off after it too, the stock map and box shown",
+       !feeds.cluster() && !feeds.hud_feed() && layers() == 0 && stock_back());
 }
 
 /* Only what the renderer needs goes over its socket. */
@@ -541,9 +586,11 @@ static void hosting()
     ok("hidden by the host: no layer, nothing sent, idle with the reason",
        r.svc->compositor().layers().empty() && r.st().state == "idle" && r.st().reason == MapFeed::kHostHidden &&
            r.svc->slots().status(map_i).state == crs::TargetState::Idle);
+    ok("hidden by the host: unseen (map_feed.h)", r.feed->unseen());
     h.shown = true;
     design.host(sc, h);
     r.pump(1500);
+    ok("shown again by the host: seen", !r.feed->unseen());
     ok("shown again: the newest picture's part first", r.st().state == "showing" &&
                                                          r.drawing("panel", crop_of(f2, 264, 40, 560, 400), &with) && with);
 
@@ -574,11 +621,120 @@ static void hosting()
        r.st().hosted && placed && placed->params.rect.x == 836 && placed->params.rect.y == 220 &&
            placed->params.rect.w == 272 && placed->params.rect.h == 120 &&
            r.drawing("panel", f, &with));
+
+    /* A host whose place cannot be drawn: the map stays on its own target,
+     * never nowhere. */
+    cr::Host missing = whole;
+    missing.src_x = 0; missing.src_y = 0; missing.src_w = 200; missing.src_h = 100;   /* outside the half-size map */
+    design.host(sc2, missing);
+    r.pump(2500, &f);
+    ok("a host's part that misses the map: the map on its own target instead",
+       r.st().state == "showing" && r.st().target == "map" && !r.st().hosted && r.drawing("map", f, &with));
+    cr::Host tiny = whole;
+    tiny.w = 40; tiny.h = 20;
+    design.host(sc2, tiny);
+    r.pump(2500, &f);
+    ok("a host's rect too small for the map: the map on its own target instead",
+       r.st().state == "showing" && r.st().target == "map" && !r.st().hosted && r.drawing("map", f, &with));
+    design.host(sc2, whole);
+    r.pump(2500, &f);
+    ok("a host that can be drawn again: hosted again", r.st().hosted && r.st().target == "panel");
     design.drop(sc2);
     r.pump(500, &f);
     r.other = nullptr;
     const int removed = std::system(("rm -rf " + root).c_str());
     (void)removed;
+}
+
+/* A theme drawing the panel with layers only hosting the map, no scene
+ * (cluster-render PROTOCOL.md "Hosting from layers"): the map moves into the
+ * panel at the host's rect, with the host's part, its own slot released,
+ * and, its layer marked as the hosted map, is drawn under the theme's
+ * layers though made after them; every theme layer hidden: back on its own
+ * target; shown: hosted again; the theme gone: back on its own target.
+ * Nothing in the feed knows the host has no scene. */
+static void layers_hosting()
+{
+    const std::vector<uint8_t> f = atlas(5);
+    Rig r;
+    r.pump(2000, &f);
+    ok("layer host: the map shown on its own target", r.st().state == "showing" && r.st().target == "map" &&
+                                                          !r.st().hosted);
+    std::unique_ptr<cr::Client> theme(new cr::Client("theme", r.path));
+    r.other = theme.get();
+    r.pump(100, &f);
+    const cr::EffectOptions fx{"#version 100\nvoid main(){gl_FragColor=vec4(0.0);}", "", 0};
+    cr::LayerOptions bg, frame;
+    bg.target = frame.target = "panel";
+    frame.x = 690; frame.y = 150; frame.w = 580; frame.h = 420;
+    const uint32_t bg_ref = theme->effect(bg, fx), frame_ref = theme->effect(frame, fx);
+    r.pump(1500, &f);
+    cr::Host h;
+    h.into = "panel";
+    h.target = "map";
+    h.x = 700; h.y = 160; h.w = 560; h.h = 400;
+    h.src_x = 264; h.src_y = 40; h.src_w = 560; h.src_h = 400;
+    theme->host(h);
+    r.pump(2500, &f);
+    bool with = false;
+    const int map_i = r.svc->slots().index("map");
+    crs::FakeGraph *g = r.gpu.graph("panel");
+    const std::vector<int> stack = g ? g->visible() : std::vector<int>();
+    const bool under = stack.size() == 3 && g->shown.quads.at(stack[0]).r.x == 700 &&
+                       g->shown.quads.at(stack[0]).r.w == 560 && g->shown.quads.at(stack[1]).r.w == 1920 &&
+                       g->shown.quads.at(stack[2]).r.w == 580;
+    ok("layer host: the map in the panel at the host's rect with its part, under the theme's background and frame, "
+       "the map's slot released",
+       r.st().state == "showing" && r.st().target == "panel" && r.st().hosted &&
+           r.drawing("panel", crop_of(f, 264, 40, 560, 400), &with) && with && under &&
+           r.svc->slots().status(map_i).state == crs::TargetState::Idle);
+
+    bg.visible = frame.visible = false;
+    theme->set(bg_ref, bg);
+    theme->set(frame_ref, frame);
+    r.pump(2500, &f);
+    ok("layer host: every theme layer hidden: the map on its own target again",
+       r.st().state == "showing" && r.st().target == "map" && !r.st().hosted && r.drawing("map", f, &with) && with);
+    bg.visible = frame.visible = true;
+    theme->set(bg_ref, bg);
+    theme->set(frame_ref, frame);
+    r.pump(2500, &f);
+    ok("layer host: shown again: hosted again", r.st().target == "panel" && r.st().hosted);
+
+    /* The theme on a page without the map: shown 0. Without hide, the map
+     * on its own target, under the panel; with hide, hidden: no layer at
+     * all, unseen. */
+    const auto videos = [&r]() {
+        int n = 0;
+        for (const crs::Layer *l : r.svc->compositor().layers())
+            n += std::string(l->kind()) == "video";
+        return n;
+    };
+    cr::Host nowhere = h;
+    nowhere.shown = false;
+    theme->host(nowhere);
+    r.pump(2500, &f);
+    ok("layer host: shown 0 without hide: the map on its own target, seen",
+       r.st().state == "showing" && r.st().target == "map" && !r.st().hosted && !r.feed->unseen());
+    nowhere.hide = true;
+    theme->host(nowhere);
+    r.pump(2500, &f);
+    ok("layer host: shown 0 with hide: hidden, no layer anywhere, the map's slot released, unseen",
+       r.st().state == "idle" && r.st().reason == MapFeed::kHostHidden && r.feed->unseen() && videos() == 0 &&
+           r.svc->slots().status(map_i).state == crs::TargetState::Idle);
+    const std::vector<uint8_t> f2 = atlas(6);
+    r.pump(500, &f2);
+    theme->host(h);
+    r.pump(2500);
+    ok("layer host: shown 1 again: hosted, the newest picture's part, seen",
+       r.st().state == "showing" && r.st().target == "panel" && !r.feed->unseen() &&
+           r.drawing("panel", crop_of(f2, 264, 40, 560, 400), &with) && with);
+
+    r.other = nullptr;
+    theme.reset();
+    r.pump(2500, &f);
+    ok("layer host: the theme gone: the map on its own target again",
+       r.st().state == "showing" && r.st().target == "map" && !r.st().hosted && r.drawing("map", f, &with) && with);
 }
 
 /* The cluster's map hosted (MapFeeds, as the service runs it): its worker
@@ -653,8 +809,9 @@ static void hosted_wake()
     pump(200, nullptr);   /* the worker's last frame taken, the next one due */
     spare = f2;
     feeds.offer(&spare, (uint64_t)r.now, r.now);
-    ok("hosted cluster map: a frame with its worker wakes the service's loop to take it",
-       scaling(*feeds.cluster(), r.now) && feeds.wake_in_ms(r.now) == MapFeed::kScaleWaitMs);
+    ok("hosted cluster map: a frame with its worker signals its scale_fd without 5 ms polling",
+       scaling(*feeds.cluster(), r.now) && feeds.cluster()->scale_fd() >= 0 &&
+           feeds.wake_in_ms(r.now) != MapFeed::kScaleWaitMs);
     pump(500, nullptr);
     bool with = false;
     ok("hosted cluster map: that frame's part drawn", r.drawing("panel", crop_of(f2, 264, 40, 560, 400), &with) && with);
@@ -732,6 +889,38 @@ static void vpp_hosting()
     r.pump(1000, &p3);
     ok("vpp: the new part's frames shown", r.drawing("panel", p3, &with) && with && r.feed->scaled_frames() == scaled);
 
+    /* The stock HMI takes the panel: unseen; the part's frames held, none
+     * sent, the loop not woken for them; the panel back, the newest part. */
+    const std::vector<uint8_t> p4 = crop_of(f2, 200, 40, 560, 400);
+    r.port.steal(r.sc.targets[1], 0x01000201);
+    r.pump(1000, &p3);
+    int spins = 0;
+    for (int step = 0; step < 200; step++) {
+        r.pump(5, &p4, 5);
+        spins += r.feed->wake_in_ms(r.now) <= 5;
+    }
+    ok("vpp: the panel taken: unseen, the part's frames held, the loop not woken for them",
+       r.feed->unseen() && r.drawing("panel", p3, &with) && with && spins <= 3);
+    /* back with the producer's newest picture on its way: the part at hand
+     * waits for it and is never written */
+    r.feed->set_picture_coming(true);
+    r.port.stock_unmap(0x203, 0x01000201);
+    for (int step = 0; step < 600 && r.st().state != "showing"; step++)
+        r.pump(5);
+    r.feed->set_picture_coming(false);
+    r.pump(50);
+    const bool waited = r.drawing("panel", p3, &with) && with;
+    const std::vector<uint8_t> p5 = crop_of(f, 200, 40, 560, 400);
+    bool older = false;
+    r.pump(5, &p5, 5);
+    for (int step = 0; step < 40; step++) {
+        r.pump(5);
+        r.drawing("panel", p4, &with);
+        older = older || with;
+    }
+    ok("vpp: the panel back, the producer's picture on its way: the part at hand waits, the newest written first",
+       !r.feed->unseen() && waited && !older && r.drawing("panel", p5, &with) && with);
+
     design.drop(sc);
     r.part = OutputPart();
     r.pump(2000, &f2);
@@ -773,6 +962,111 @@ static const crs::VideoParams *map_video(Rig &r)
 {
     const crs::Layer *l = r.map_layer();
     return l && std::string(l->kind()) == "video" ? &static_cast<const crs::VideoLayer *>(l)->video() : nullptr;
+}
+
+/* The cluster and the HUD both on, a moving map, the cap at 2500 KB/s (as a
+ * car remembers it): the HUD's moving frames go packed while the
+ * cluster's writes wait, so the HUD keeps its 10 a second and the cluster most of the
+ * rest; the HUD alone goes exact, past the cap too. */
+static void hud_and_cluster_share()
+{
+    Rig b(false, 6000, false, true, true);
+    b.feed.reset();
+    b.sc.targets[2].share = true;
+    b.sc.budget.max_bps = 2500 * 1024;
+    b.start();
+    FeedConfig fc;
+    fc.socket = b.path;
+    fc.video.level_bits = 0;
+    fc.hud_width_pct = 70;   /* 560x244 on the 800x480 HUD */
+    MapFeeds feeds(fc, true, true, 10);
+    feeds.set_stream(true, false, Picture::Shown);
+    std::vector<uint8_t> spare;
+    int seed = 0;
+    /* a new picture every 33 ms, each unlike the last in every byte, its
+     * colour planes too */
+    const auto pump = [&](int64_t ms) {
+        for (int64_t t = 0; t < ms; t += 5) {
+            b.now += 5;
+            if (t % 33 < 5) {
+                spare.resize(1088 * 720);
+                seed++;
+                for (size_t i = 0; i < spare.size(); i++)
+                    spare[i] = (uint8_t)((i / 5 + seed * 17) & 0xff);
+                feeds.offer(&spare, (uint64_t)b.now, b.now);
+            }
+            for (int round = 0; round < 400; round++) {
+                std::vector<pollfd> fds;
+                const size_t first = b.svc->poll_fds(&fds);
+                const int n = ::poll(fds.data(), fds.size(), 0);
+                b.port.tick(b.now);
+                b.svc->after_poll(fds, first, b.now);
+                const bool pending = (feeds.cluster() && feeds.cluster()->wants_write()) ||
+                                     (feeds.hud_feed() && feeds.hud_feed()->wants_write());
+                const bool busy = scaling(feeds, b.now);
+                if (busy)
+                    usleep(1000);
+                feeds.poll(b.now);
+                if (round > 0 && n <= 0 && !pending && !busy)
+                    break;
+            }
+        }
+    };
+    const auto video = [&](int target) -> const crs::VideoLayer * {
+        for (const crs::Layer *x : b.svc->compositor().layers())
+            if (x->target() == target && std::string(x->kind()) == "video")
+                return static_cast<const crs::VideoLayer *>(x);
+        return nullptr;
+    };
+    /* the layer's frames sent and of them packed */
+    const auto counts = [&](int target, unsigned long long *packed) {
+        unsigned long long sent = 0;
+        *packed = 0;
+        if (const crs::VideoLayer *l = video(target)) {
+            const std::string s = l->stats();
+            std::sscanf(s.c_str(), "%llu sent", &sent);
+            const size_t at = s.find(" rects, ");
+            if (at != std::string::npos)
+                std::sscanf(s.c_str() + at + 8, "%llu packed", packed);
+        }
+        return sent;
+    };
+    pump(3000);
+    unsigned long long cp0, hp0;
+    const unsigned long long c0 = counts(0, &cp0), h0 = counts(2, &hp0);
+    pump(10000);
+    unsigned long long cp1, hp1;
+    const unsigned long long c1 = counts(0, &cp1), h1 = counts(2, &hp1);
+    const crs::VideoLayer *hud = video(2);
+    char name[240];
+    std::snprintf(name, sizeof name,
+                  "both, moving, cap 2500 KB/s: the HUD's frames packed while the cluster waits (%llu of %llu "
+                  "in 10 s), the HUD at 10 a second, the cluster at %llu a second",
+                  hp1 - hp0, h1 - h0, (c1 - c0) / 10);
+    ok(name, hud && hud->video().pan_blocks && hp1 - hp0 >= (h1 - h0) / 2 && h1 - h0 >= 90 && (c1 - c0) / 10 >= 7);
+
+    feeds.set_cluster(false);
+    pump(3000);
+    unsigned long long hp2, hp3;
+    const unsigned long long h2 = counts(2, &hp2);
+    pump(10000);
+    const unsigned long long h3 = counts(2, &hp3);
+    std::snprintf(name, sizeof name, "the HUD alone, moving: the whole budget, its frames exact (%llu of %llu packed)",
+                  hp3 - hp2, h3 - h2);
+    ok(name, h3 - h2 >= 90 && hp3 - hp2 <= (h3 - h2) / 10);
+
+    /* the largest HUD map (85%, 680x300): more than the cap at 10 a second,
+     * still exact, as many as the budget takes */
+    feeds.set_hud_width(85);
+    pump(3000);
+    unsigned long long hp4, hp5;
+    const unsigned long long h4 = counts(2, &hp4);
+    pump(10000);
+    const unsigned long long h5 = counts(2, &hp5);
+    std::snprintf(name, sizeof name,
+                  "the HUD alone at 85%%, moving, past the cap: its frames exact (%llu of %llu packed)", hp5 - hp4,
+                  h5 - h4);
+    ok(name, h5 - h4 >= 60 && hp5 == hp4);
 }
 
 /* always_packed: 0 (the default), the layer without always_packed, a still map
@@ -896,7 +1190,8 @@ struct OldRenderer {
     int lfd = -1, cfd = -1;
     std::string in;
     std::vector<std::string> ops;
-    bool packed = false;
+    bool packed = false, fresh = false;
+    std::string targets = "map:1088x480,panel:1920x720";   /* its hello's */
 
     OldRenderer()
     {
@@ -941,9 +1236,11 @@ struct OldRenderer {
             if (cr::parse_json(ops.back(), &j) && j["op"] == "hello") {
                 std::vector<std::pair<std::string, std::string>> kv = {
                     {"ev", cr::json_quote("hello")}, {"proto", "1"}, {"backend", cr::json_quote("id7")},
-                    {"targets", cr::json_quote("map:1088x480,panel:1920x720")}, {"repeat", "1"}};
+                    {"targets", cr::json_quote(targets)}, {"repeat", "1"}};
                 if (packed)
                     kv.push_back({"always_packed", "1"});
+                if (fresh)
+                    kv.push_back({"fresh_ms", "1"});
                 const std::string h = cr::encode(cr::kJson, cr::json_object(kv));
                 if (write(cfd, h.data(), h.size()) != (ssize_t)h.size())
                     std::printf("old renderer: hello not written\n");
@@ -1044,16 +1341,450 @@ static void renderer_changed()
     }
 }
 
+/* cluster-render upgraded or downgraded under the feed (fresh_ms): after
+ * the reconnect the layer made again with fresh_ms, or without it. */
+static void renderer_fresh_changed()
+{
+    for (int up = 0; up < 2; up++) {
+        OldRenderer r;
+        r.fresh = !up;
+        FeedConfig fc;
+        fc.socket = r.path;
+        MapFeed feed(fc);
+        feed.set_stream(true, false, Picture::Shown);
+        int64_t now = 100000;
+        auto run = [&] {
+            for (int i = 0; i < 400; i++) {
+                now += 5;
+                r.poll();
+                feed.poll(now);
+                r.poll();
+            }
+        };
+        run();
+        const bool before = r.layer_op().find("\"fresh_ms\"") != std::string::npos;
+        r.fresh = up;
+        r.hang_up();
+        run();
+        const std::string op = r.layer_op();
+        const bool after = op.find("\"fresh_ms\"") != std::string::npos;
+        if (up)
+            ok("fresh_ms: an older cluster-render upgraded under the feed: the layer with fresh_ms after the reconnect",
+               !before && after);
+        else
+            ok("fresh_ms: cluster-render downgraded under the feed: the layer without fresh_ms after the reconnect",
+               before && !op.empty() && !after);
+    }
+}
+
+/* cluster-render's HUD found to be the F Series one: the HUD feed's
+ * connection closed, its next hello with hud:480x240 instead of 800x480:
+ * the layer made again inside 480x240; a hello with the same size again
+ * leaves it as it is. On 480x240 the map has room to move. */
+static void renderer_hud_resized()
+{
+    OldRenderer r;
+    r.targets = "map:1088x480,panel:1920x720,hud:800x480";
+    FeedConfig fc;
+    fc.socket = r.path;
+    fc.target = "hud";
+    MapFeed feed(fc);
+    feed.set_stream(true, false, Picture::Shown);
+    int64_t now = 100000;
+    auto run = [&] {
+        for (int i = 0; i < 400; i++) {
+            now += 5;
+            r.poll();
+            feed.poll(now);
+            r.poll();
+        }
+    };
+    /* the layer op's rect: x + w and y + h */
+    auto extent = [](const std::string &op, unsigned *right, unsigned *bottom) {
+        cr::Json j;
+        if (op.empty() || !cr::parse_json(op, &j))
+            return false;
+        *right = (unsigned)(std::strtoul(j["x"].c_str(), nullptr, 10) + std::strtoul(j["w"].c_str(), nullptr, 10));
+        *bottom = (unsigned)(std::strtoul(j["y"].c_str(), nullptr, 10) + std::strtoul(j["h"].c_str(), nullptr, 10));
+        return true;
+    };
+    run();
+    unsigned right = 0, bottom = 0;
+    const bool first = extent(r.layer_op(), &right, &bottom);
+    ok("HUD resized: the layer first made for 800x480, the kit's fitted box (452x200 at 173,140)",
+       first && right == 625 && bottom == 340);
+    r.targets = "map:1088x480,panel:1920x720,hud:480x240";
+    r.hang_up();
+    run();
+    const bool second = extent(r.layer_op(), &right, &bottom);
+    ok("HUD resized: after the reconnect made again inside 480x240", second && right <= 480 && bottom <= 240);
+    ok("HUD resized: 480x240's default box 57 % wide, centred with room around it (273x120 at 103,60, shown "
+       "272x120)",
+       second && right == 375 && bottom == 180);
+    feed.set_hud_offset(-30, 20);
+    ok("HUD resized: the map moves on 480x240", feed.hud_offset_x() == -30 && feed.hud_offset_y() == 20);
+    feed.set_hud_offset(-800, 800);
+    ok("HUD resized: held inside 480x240 (103 left, 60 down at most)",
+       feed.hud_offset_x() == -103 && feed.hud_offset_y() == 60);
+    feed.set_hud_offset(0, 0);
+    const size_t layers = std::count_if(r.ops.begin(), r.ops.end(), [](const std::string &o) {
+        return o.find("\"layer\"") != std::string::npos && o.find("\"kind\"") != std::string::npos;
+    });
+    r.hang_up();
+    run();
+    const size_t again = std::count_if(r.ops.begin(), r.ops.end(), [](const std::string &o) {
+        return o.find("\"layer\"") != std::string::npos && o.find("\"kind\"") != std::string::npos;
+    });
+    ok("HUD resized: the same size in the next hello: the layer sent once, as it was",
+       again == 1 && extent(r.layer_op(), &right, &bottom) && right <= 480 && bottom <= 240 && layers >= 1);
+    r.targets = "map:1088x480,panel:1920x720,hud:800x480";
+    r.hang_up();
+    run();
+    ok("HUD resized back to 800x480: the kit's fitted box as before (452x200 at 173,140)",
+       extent(r.layer_op(), &right, &bottom) && right == 625 && bottom == 340);
+    r.targets = "map:1088x480,panel:1920x720,hud:353x203";
+    r.hang_up();
+    run();
+    ok("HUD of another size (353x203): the kit's fitted box, the whole width (352x156 at 0,23)",
+       extent(r.layer_op(), &right, &bottom) && right == 352 && bottom == 179);
+}
+
+/* An exclusive alert of another app over a target: every layer under it
+ * suspended, still written by the renderer. */
+static uint32_t alert_over(cr::Client *c, const char *target)
+{
+    cr::LayerOptions lo;
+    lo.target = target;
+    lo.klass = "alert";
+    lo.exclusive = true;
+    lo.w = lo.h = 64;
+    cr::ImageOptions io;
+    io.w = io.h = 64;
+    const uint32_t a = c->image(lo, io);
+    const std::vector<uint8_t> px(64 * 64 * 4, 255);
+    c->pixels(a, {}, px.data(), px.size());
+    return a;
+}
+
+/* Unseen (map_feed.h): the stock map taking the slot, the map parked behind
+ * it (no take-over), is not seen; its frames reach the renderer at most once
+ * a second, enough that it never stalls, the app told the stock map holds
+ * the slot; the stock map gone, the map seen again draws the newest picture
+ * first, at once, and takes every frame again. Under another app's
+ * exclusive alert, which the renderer keeps writing it under, it is seen.
+ * Hidden by a scene host: unseen too (hosting above). MapFeeds: unseen only
+ * while every feed that takes frames is: the cluster's parked with the
+ * HUD's shown is seen; the HUD giving way to BMW's lists as well, unseen;
+ * the cluster's alone, unseen; each feed, unseen, scales and sends at most
+ * once a second while the other takes its frames at its rate. */
+static void unseen_map()
+{
+    const uint64_t kStock = 0x01000101;
+    const std::vector<uint8_t> f1 = atlas(21), f2 = atlas(22);
+    Rig r(false, 6000);
+    r.sc.targets[0].take_over_stock = false;
+    r.start();
+    r.pump(1500, &f1);
+    ok("unseen: shown, seen", r.st().state == "showing" && !r.feed->unseen());
+    cr::Client app("alerting", r.path);
+    r.other = &app;
+    const uint32_t a = alert_over(&app, "map");
+    r.pump(1000, &f1);
+    const unsigned long long under = r.received();
+    r.pump(2000, &f1);
+    ok("under another app's exclusive alert, still written: seen, every frame reaches the renderer",
+       r.st().reason == "under an alert on the cluster" && !r.feed->unseen() && r.received() - under >= 28);
+    app.drop(a);
+    r.pump(1000, &f1);
+    r.other = nullptr;
+
+    r.port.steal(r.sc.targets[0], kStock);
+    r.pump(1000, &f1);
+    ok("unseen: parked behind the stock map, not seen, the app told why",
+       r.feed->unseen() && r.st().state == "starting" && r.st().reason == "the stock map holds the slot");
+    const unsigned long long before = r.received();
+    r.pump(8000, &f1);   /* 123 frames, at a frame each 65 ms */
+    const unsigned long long sent = r.received() - before;
+    ok("unseen: no frame, a repeat a second reaches the renderer", sent >= 4 && sent <= 9);
+    ok("unseen: past stall_ms, still fed: parked, not stalled",
+       r.feed->unseen() && r.st().reason == "the stock map holds the slot");
+    r.port.stock_unmap(0x100, kStock);
+    for (int step = 0; step < 400 && r.st().state != "showing"; step++)
+        r.pump(5);
+    r.pump(500, &f1);
+
+    /* The first write when it is seen again: a frame sent as the slot is
+     * taken (before the feed knows) is never written, nor the pictures held
+     * meanwhile; the newest is, at once. */
+    const std::vector<uint8_t> f_pend = atlas(23), f_mid = atlas(24), f_new = atlas(25);
+    r.port.steal(r.sc.targets[0], kStock);
+    r.spare.assign(f_pend.begin(), f_pend.end());
+    r.feed->offer(&r.spare, (uint64_t)r.now, r.now);
+    r.pump(1000, &f_mid);
+    r.spare.assign(f_new.begin(), f_new.end());
+    r.feed->offer(&r.spare, (uint64_t)r.now, r.now);
+    bool stale = false;
+    const auto drawn = [&r](const std::vector<uint8_t> &f) {
+        bool w = false;
+        r.drawing("map", f, &w);
+        return w;
+    };
+    ok("unseen: the frames sent and held while parked never written",
+       r.feed->unseen() && !drawn(f_pend) && !drawn(f_mid));
+    r.port.stock_unmap(0x100, kStock);
+    int steps = 0;
+    for (; steps < 400 && r.st().state != "showing"; steps++) {
+        r.pump(5);
+        stale = stale || drawn(f_pend) || drawn(f_mid);
+    }
+    bool fresh = false;
+    for (int step = 0; step < 20 && !fresh; step++) {
+        r.pump(5);
+        stale = stale || drawn(f_pend) || drawn(f_mid);
+        fresh = drawn(f_new);
+    }
+    ok("seen again: the first picture written is the newest, within 100 ms, never an older one",
+       steps < 400 && fresh && !stale && !r.feed->unseen());
+    /* Seen again with the producer's picture on its way that never comes:
+     * the picture at hand after kAwaitMs. */
+    const std::vector<uint8_t> f_hand = atlas(26);
+    r.port.steal(r.sc.targets[0], kStock);
+    r.pump(1000, &f1);
+    r.spare.assign(f_hand.begin(), f_hand.end());
+    r.feed->offer(&r.spare, (uint64_t)r.now, r.now);
+    r.feed->set_picture_coming(true);
+    r.port.stock_unmap(0x100, kStock);
+    for (int step = 0; step < 400 && r.st().state != "showing"; step++)
+        r.pump(5);
+    r.pump(100);
+    const bool held_back = !drawn(f_hand);
+    r.pump(200);
+    r.feed->set_picture_coming(false);
+    ok("seen again, the producer's picture on its way never comes: the picture at hand after kAwaitMs",
+       held_back && drawn(f_hand));
+    const unsigned long long again = r.received();
+    r.pump(2000, &f1);
+    ok("seen again: every frame reaches the renderer", r.received() - again >= 28 && r.st().state == "showing");
+
+    /* The smallest stall_ms (idle_ms 1000): parked for 5 s (asking for the
+     * slot again now and then), kept by repeats, never stalled. */
+    {
+        Rig q(false, 1000);
+        q.sc.targets[0].take_over_stock = false;
+        q.start();
+        q.pump(1500, &f1);
+        q.port.steal(q.sc.targets[0], kStock);
+        q.pump(500, &f1);
+        bool kept = true;
+        int unseen_steps = 0, repeated = 0;
+        for (int step = 0; step < 50; step++) {
+            const bool was = q.feed->unseen();
+            const unsigned long long n = q.received();
+            q.pump(100, &f1);
+            kept = kept && q.st().state == "starting";
+            if (was && q.feed->unseen()) {
+                unseen_steps++;
+                repeated += q.received() != n;
+            }
+        }
+        ok("unseen, stall_ms 1000: parked 5 s, never stalled, unseen most of it, a repeat every quarter of stall_ms",
+           kept && unseen_steps >= 30 && repeated * 100 >= unseen_steps * 30);
+    }
+
+    /* MapFeeds, the cluster's and the HUD's */
+    Rig b(false, 6000, false, true, true);
+    b.feed.reset();
+    b.sc.targets[0].take_over_stock = false;
+    b.start();
+    FeedConfig fc;
+    fc.socket = b.path;
+    fc.video.level_bits = 0;
+    MapFeeds feeds(fc, true, true, 10);
+    feeds.set_stream(true, false, Picture::Shown);
+    std::vector<uint8_t> spare;
+    unsigned seq = 0;
+    const auto pump = [&](int64_t ms) {
+        for (int64_t t = 0; t < ms; t += 5) {
+            b.now += 5;
+            if (t % 65 == 0) {
+                spare.assign(f1.begin(), f1.end());
+                spare[(seq++) % 1088] ^= 0x80;   /* a moving map: each frame another picture */
+                feeds.offer(&spare, (uint64_t)b.now, b.now);
+            }
+            for (int round = 0; round < 400; round++) {
+                std::vector<pollfd> fds;
+                const size_t first = b.svc->poll_fds(&fds);
+                const int n = ::poll(fds.data(), fds.size(), 0);
+                b.port.tick(b.now);
+                b.svc->after_poll(fds, first, b.now);
+                const bool pending = (feeds.cluster() && feeds.cluster()->wants_write()) ||
+                                     (feeds.hud_feed() && feeds.hud_feed()->wants_write());
+                const bool busy = scaling(feeds, b.now);
+                if (busy)
+                    usleep(1000);
+                feeds.poll(b.now);
+                if (round > 0 && n <= 0 && !pending && !busy)
+                    break;
+            }
+        }
+    };
+    const auto frames_on = [&](const char *target) {
+        unsigned long long sum = 0;
+        for (const crs::Layer *l : b.svc->compositor().layers()) {
+            if (b.svc->slots().targets()[l->target()].name != target || std::string(l->kind()) != "video")
+                continue;
+            unsigned long long n[4] = {};
+            std::sscanf(l->stats().c_str(), "%llu sent, %llu unchanged, %llu within threshold, %llu superseded",
+                        &n[0], &n[1], &n[2], &n[3]);
+            sum += n[0] + n[1] + n[2] + n[3];
+        }
+        return sum;
+    };
+    pump(2000);
+    ok("MapFeeds: both shown, seen", !feeds.unseen() && feeds.status("d").state == "showing" &&
+                                         feeds.status("d").hud_state == "showing");
+    b.port.steal(b.sc.targets[0], kStock);
+    pump(1000);
+    unsigned long long m0 = frames_on("map"), h0 = frames_on("hud");
+    pump(4000);
+    const unsigned long long map_sent = frames_on("map") - m0, hud_sent = frames_on("hud") - h0;
+    ok("MapFeeds: the cluster's parked, the HUD's shown: seen",
+       !feeds.unseen() && feeds.cluster()->unseen() && !feeds.hud_feed()->unseen());
+    ok("MapFeeds: the unseen cluster's a repeat a second, the HUD's frames at hud_fps",
+       map_sent >= 2 && map_sent <= 6 && hud_sent >= 30);
+    b.port.stock_map(0x322, 0x01000322);   /* BMW's list on the HUD: it gives way */
+    pump(1000);
+    m0 = frames_on("map");
+    h0 = frames_on("hud");
+    pump(4000);
+    ok("MapFeeds: the HUD giving way to BMW's list too: unseen", feeds.unseen() && feeds.hud_feed()->unseen());
+    const unsigned long long hud_unseen = frames_on("hud") - h0;
+    ok("MapFeeds: the unseen HUD scales nothing, a repeat a second", hud_unseen >= 2 && hud_unseen <= 6);
+    feeds.set_hud_width(60);   /* a new layer at the new size, its target's state unchanged */
+    pump(1000);
+    h0 = frames_on("hud");
+    pump(3000);
+    ok("MapFeeds: the HUD resized while giving way: its new layer unseen, once a second",
+       feeds.hud_feed()->unseen() && frames_on("hud") - h0 >= 2 && frames_on("hud") - h0 <= 5);
+    b.port.stock_unmap(0x322, 0x01000322);
+    pump(3000);
+    ok("MapFeeds: the list gone, the HUD back: seen", !feeds.unseen() && !feeds.hud_feed()->unseen() &&
+                                                       feeds.status("d").hud_state == "showing");
+    feeds.set_hud(false);
+    pump(500);
+    ok("MapFeeds: the cluster's alone, parked: unseen", feeds.unseen());
+    b.port.stock_unmap(0x100, kStock);
+    pump(1000);
+    ok("MapFeeds: the stock map gone: seen, showing", !feeds.unseen() && feeds.status("d").state == "showing");
+    feeds.set_cluster(false);
+    ok("MapFeeds: neither: not unseen (no pictures at all)", !feeds.unseen() && !feeds.wants_frames());
+}
+
+/* The image layer of the turn card, if the renderer has one. */
+static const crs::Layer *card_layer(Rig *r)
+{
+    for (const crs::Layer *l : r->svc->compositor().layers())
+        if (std::string(l->kind()) == "image")
+            return l;
+    return nullptr;
+}
+
+/* The turn card (MapFeed::set_card): an image layer over the map at its
+ * place in the picture, which never asks for the slot, holds it or holds
+ * BMW's turn box; no layer while the map is hidden or its video stalled,
+ * so a stalled video releases the slot with the card set; gone when
+ * cleared; the map's own state as it was throughout. */
+static void turn_card()
+{
+    const std::vector<uint8_t> f = atlas(21);
+    Rig r;
+    r.pump(1500, &f);
+    Maneuver m;
+    m.kind = Maneuver::Left;
+    m.distance = "200 m";
+    m.road = "Av. Brasil";
+    std::vector<uint8_t> card;
+    render_turn_card(m, &card);
+    r.feed->set_card(&card, kTurnCardW, kTurnCardH, kTurnCardX, kTurnCardBottomY);
+    r.pump(500, &f);
+    const crs::Layer *c = card_layer(&r);
+    ok("turn card: an image layer over the map, 360x56 where it was put, shown, the map still showing",
+       c && c->params.visible && c->params.rect.x == kTurnCardX && c->params.rect.y == kTurnCardBottomY &&
+           c->params.rect.w == 360 && c->params.rect.h == 56 && c->params.z == 1 && r.st().state == "showing" &&
+           r.feed->card_drawn());
+    ok("turn card: it neither asks for nor holds the slot, BMW's turn box or the target over pop-ups",
+       c && !c->params.contend && c->params.guide_hold && c->params.yield);
+    crs::FakeGraph *g = r.gpu.graph("map");
+    bool pixels = false;
+    if (g)
+        for (const auto &kv : g->shown.buffers)
+            pixels = pixels || kv.second.px == card;
+    ok("turn card: its pixels in the map's scene", pixels);
+    m.distance = "150 m";
+    std::vector<uint8_t> next;
+    render_turn_card(m, &next);
+    r.feed->set_card(&next, kTurnCardW, kTurnCardH, kTurnCardX, kTurnCardBottomY);
+    r.pump(1000, &f);
+    pixels = false;
+    for (const auto &kv : g->shown.buffers)
+        pixels = pixels || kv.second.px == next;
+    ok("turn card: another distance replaces the pixels, the same layer", pixels && card_layer(&r) == c);
+    r.feed->set_card(&next, kTurnCardW, kTurnCardH, kTurnCardX, kTurnCardTopY);
+    r.pump(300, &f);
+    c = card_layer(&r);
+    ok("turn card: moved to the top", c && c->params.rect.y == kTurnCardTopY && c->params.visible);
+    /* below the arrow the compact one: another shape, a new layer */
+    std::vector<uint8_t> low;
+    render_turn_card(m, &low, true);
+    r.feed->set_card(&low, kTurnCardW, kTurnCardCompactH, kTurnCardX, kTurnCardBottomY);
+    r.pump(300, &f);
+    c = card_layer(&r);
+    ok("turn card: the compact one below the arrow, its own height, shown",
+       c && c->params.rect.y == kTurnCardBottomY && c->params.rect.h == (int)kTurnCardCompactH && c->params.visible);
+    r.feed->set_card(&next, kTurnCardW, kTurnCardH, kTurnCardX, kTurnCardTopY);
+    r.pump(300, &f);
+    c = card_layer(&r);
+    ok("turn card: and back at the top, two lines again",
+       c && c->params.rect.y == kTurnCardTopY && c->params.rect.h == 56 && c->params.visible);
+    r.feed->set_stream(true, false, Picture::Blank);
+    r.pump(300, &f);
+    ok("turn card: no layer while the map is hidden", !card_layer(&r) && !r.feed->card_drawn() && r.st().state == "idle");
+    r.feed->set_stream(true, false, Picture::Shown);
+    r.pump(1500, &f);
+    c = card_layer(&r);
+    ok("turn card: shown again with the map", c && c->params.visible && r.st().state == "showing");
+    /* The video stalls (no frame for stall_ms) with the card set: the card
+     * goes, so nothing keeps the slot, which the map releases after its
+     * linger; frames again bring both back. */
+    const int releases = r.port.releases;
+    r.pump(6100);
+    ok("turn card: the video stalled: no card layer, the map idle", !card_layer(&r) && !r.feed->card_drawn() && r.st().state == "idle");
+    r.pump(2000);
+    ok("turn card: the video stalled: the slot released", r.port.releases > releases && r.st().state == "idle");
+    r.pump(2500, &f);
+    c = card_layer(&r);
+    ok("turn card: frames again: the map and its card back", c && c->params.visible && r.st().state == "showing" && r.feed->card_drawn());
+    r.feed->set_card(nullptr, 0, 0, 0, 0);
+    r.pump(300, &f);
+    ok("turn card: cleared, no layer, the map still showing",
+       !card_layer(&r) && !r.feed->card_drawn() && r.st().state == "showing");
+}
+
 int main()
 {
     signal(SIGPIPE, SIG_IGN);
     setvbuf(stdout, nullptr, _IONBF, 0);
     hosting();
+    layers_hosting();
     hosted_wake();
     vpp_hosting();
     always_packed_map();
     old_renderer();
     renderer_changed();
+    renderer_fresh_changed();
+    renderer_hud_resized();
+    unseen_map();
+    turn_card();
     Rig r;
     r.pump(100);
     const crs::Layer *l = r.map_layer();
@@ -1094,8 +1825,11 @@ int main()
     std::vector<uint8_t> b2 = f2, b3 = f3;
     r.feed->offer(&b2, 2, r.now);
     r.feed->offer(&b3, 3, r.now);
-    ok("a frame is taken without a copy: an earlier frame's buffer comes back for each, the last sent kept",
-       b2.size() == f2.size() && b3.size() == f3.size() && b2 == f1 && b3 == f1);
+    /* b2 takes the place of the frame sent last, whose buffer comes back. For b3, the returned buffer is
+     * either an earlier frame's recycled buffer (when f2 went out via shared memory or a large socket buffer)
+     * or a fresh buffer when f2 is still queued on the socket (client.h, frame()). Never a copy of f3. */
+    ok("a frame is taken without a copy: an earlier frame's buffer comes back, then one of them or a new one",
+       b2.size() == f2.size() && b3.size() == f3.size() && b2 == f1 && b3 != f3);
     r.pump(200);
     g = r.gpu.graph("map");
     bool newest = false, stale = false;
@@ -1320,6 +2054,7 @@ int main()
     guide_hold();
     show_off();
     only_what_is_needed();
+    hud_and_cluster_share();
     {   /* (its own scope: the names of the rest of main) */
     /* ---- MapFeeds: the cluster, and the HUD's copy when it is on ---- */
     Rig b(false, 6000, false, true, true);

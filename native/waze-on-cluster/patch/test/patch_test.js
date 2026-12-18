@@ -3,14 +3,16 @@
 // Copyright (C) 2026 Robert Nisipeanu
 /* Proves carplay_patch.js against the unit's carplay binary (CARPLAY_BIN): the
  * located sites are the documented ones; the app's plan laid over stock is
- * the patch earlier releases wrote; the plan's sinks, geometry and safe area,
+ * the patch earlier releases wrote but for the safe area and the ShowUI URL
+ * (the map alone); the plan's sinks, geometry and safe area,
  * and its refusals (a file not pristine, a damaged site, a build outside the
  * proven list, the cluster-coding gate); status, verify, foreign and
  * byte-exact revert of earlier releases' patches (earlier_patcher.js, and
  * the bytes of each release before it: the variant and sink alone, no
  * resolution, no URL edits, the URL with ETA, 0.10.6's safe area), one cut
  * short, bytes another tool left there kept; region-bounded diffs, a
- * read-only probe, and the record a revert writes. Without CARPLAY_BIN it
+ * read-only probe, and the record a revert writes; the plan's max FPS edit
+ * at its documented site. Without CARPLAY_BIN it
  * skips.
  *
  *   node patch_test.js
@@ -21,8 +23,8 @@ var car = require('./head_unit_env.js');   /* a HIGH head unit, coded KI_KOMBI_V
 var record = require('../patch_record.js');
 
 var fs = require('fs');
-var os = require('os');
 var path = require('path');
+var tmp = require('./tmp.js');
 var crypto = require('crypto');
 var cp = require('child_process');
 
@@ -41,11 +43,13 @@ function callBytes(buf) { return buf.slice(CALL, CALL + CALL_LEN).toString('hex'
 var RES_OFFS = [0x20ca30, 0x20ca52, 0x20ca64, 0x20ca72];
 function resImmediates(buf) { return RES_OFFS.map(function (o) { return buf.slice(o, o + 10).toString('hex'); }); }
 var RES_STOCK = ['48baea0000006e000000', '48b88007000084030000', '48b80000000064020000', '48b80e0200000202c000'];
-/* 1088x480 at 138x61 mm, view offset (0,0), safe 504x368 at (286,72). */
-var RES_DEFAULT = ['48ba8a0000003d000000', '48b840040000e0010000', '48b800000000f8010000', '48b8700100001e014800'];
+/* 1088x480 at 138x61 mm, view offset (0,0), safe 8x368 at (534,72): this
+ * version's; earlier releases' the same with safe 504x368 at (286,72). */
+var RES_DEFAULT = ['48ba8a0000003d000000', '48b840040000e0010000', '48b80000000008000000', '48b87001000016024800'];
+var RES_EARLIER = ['48ba8a0000003d000000', '48b840040000e0010000', '48b800000000f8010000', '48b8700100001e014800'];
 /* The geometry 0.10.6 wrote: the same with safe 476x306 at (306,72). */
 var RES_0106 = ['48ba8a0000003d000000', '48b840040000e0010000', '48b800000000dc010000', '48b83201000032014800'];
-/* The patch record's key of each (carplay_patch.js resKey). */
+/* The patch record's key of earlier releases' and 0.10.6's (carplay_patch.js resKey). */
 var GEOM_KEY = '1088x480/138x61/504x368+286+72', GEOM_KEY_0106 = '1088x480/138x61/476x306+306+72';
 /* The same size with the safe area the whole frame (--safe full). */
 var RES_FULLSAFE = ['48ba8a0000003d000000', '48b840040000e0010000', '48b80000000040040000', '48b8e001000000000000'];
@@ -65,12 +69,19 @@ var MAPURL = [
  * 0x2908a0 hold `mCinemoCarPlay->ShowUI(` and the URL (at 0x2908b8), and
  * requestStream's 11 bytes at 0x18188a load the URL (mov rdi,r12 ; lea
  * rsi,[0x2908b8] ; nop) instead of reading the cluster display's URL
- * (call 0x1fe5e0 ; mov rdi,r12 ; mov rsi,[rax]). Index 1 stock, 2 patched. */
+ * (call 0x1fe5e0 ; mov rdi,r12 ; mov rsi,[rax]). Index 1 stock, 2 the URL
+ * with ETA releases 0.10.4-0.14.31 wrote, 3 this version's, the map alone. */
 var SHOWUI = [
     [0x2908a0, Buffer.from('mCinemoCarPlay->ShowUI( ::carplay::CarPlayConstantsRepository::a', 'latin1').toString('hex'),
-        Buffer.from('mCinemoCarPlay->ShowUI(\0maps:/car/instrumentcluster?showETA=yes\0', 'latin1').toString('hex')],
-    [0x18188a, 'e851cd07004c89e7488b30', '4c89e7488d3524f0100090'],
+        Buffer.from('mCinemoCarPlay->ShowUI(\0maps:/car/instrumentcluster?showETA=yes\0', 'latin1').toString('hex'),
+        Buffer.from('mCinemoCarPlay->ShowUI(\0maps:/car/instrumentcluster/map\0\0\0\0\0\0\0\0\0', 'latin1').toString('hex')],
+    [0x18188a, 'e851cd07004c89e7488b30', '4c89e7488d3524f0100090', '4c89e7488d3524f0100090'],
 ];
+/* Edit 7 (max FPS): the cluster display builder's 7 bytes at 0x207a24 read
+ * the displays' max FPS constant (call 0x1fe5a0 ; mov eax,[rax]: 60, at
+ * 0x2a2c50), patched they load 30 (mov eax,30 ; xchg ax,ax). Index 1 stock,
+ * 2 patched. */
+var FPS = [[0x207a24, 'e8776bffff8b00', 'b81e0000006690']];
 function rangeBytes(R, buf) { return R.map(function (m) { return buf.toString('hex', m[0], m[0] + m[1].length / 2); }); }
 function rangesAre(R, buf, i) { return JSON.stringify(rangeBytes(R, buf)) === JSON.stringify(R.map(function (m) { return m[i]; })); }
 function inRanges(R, x) { return R.some(function (m) { return x >= m[0] && x < m[0] + m[1].length / 2; }); }
@@ -89,8 +100,10 @@ function withShowUi(buf, i) { return withRanges(SHOWUI, buf, i); }
  * (0.10.2-0.10.3). */
 function asRelease(buf, rel) { return withMapUrl(withShowUi(buf, 1), rel === 'none' ? 1 : rel === 'map' ? 2 : 3); }
 function withoutMapUrl(buf) { return asRelease(buf, 'none'); }
-/* The geometry 0.10.6 wrote, in place of this version's. */
+/* The geometry 0.10.6 wrote, in place of the one there. */
 function safe0106(b) { RES_OFFS.forEach(function (o, i) { Buffer.from(RES_0106[i], 'hex').copy(b, o); }); return b; }
+/* A copy with the res immediates `res` (RES_DEFAULT, ...). */
+function withRes(buf, res) { var b = Buffer.from(buf); RES_OFFS.forEach(function (o, i) { Buffer.from(res[i], 'hex').copy(b, o); }); return b; }
 /* Build an "older patch" binary: variant + sink applied, self-start still
  * stock. Patches the bytes directly, bypassing the patcher. */
 function makeEdit12Only(panel, sinkUrl) {
@@ -117,7 +130,7 @@ function inRegion(d, off, len) { return d.every(function (x) { return x >= off &
 if (!fs.existsSync(SRC)) { process.stdout.write('SKIP: set CARPLAY_BIN to a copy of the unit\'s /usr/bin/carplay (carplay 22.28.3)\n'); process.exit(0); }
 ok('source is the known pristine build', sha256(SRC) === ORIG_SHA, sha256(SRC));
 
-var dir = fs.mkdtempSync(path.join(os.tmpdir(), 'woc-patch-'));
+var dir = tmp.dir();
 var tgt = path.join(dir, 'carplay');
 fs.writeFileSync(tgt, fs.readFileSync(SRC));
 var SRCBUF = fs.readFileSync(SRC);
@@ -148,31 +161,41 @@ try {
     ok('status: pristine, variant ORIGINAL, sink ORIGINAL, selfstart ORIGINAL, res ORIGINAL, mapurl ORIGINAL',
         /variant:\s+ORIGINAL/.test(r.out) && /sink:\s+ORIGINAL/.test(r.out) && /selfstart:\s+ORIGINAL/.test(r.out) && /res:\s+ORIGINAL \(IC_HIGH advertises 1920x900\)/.test(r.out) &&
         /^mapurl:\s+ORIGINAL \(the phone streams the cluster map once a route starts\)$/m.test(r.out) &&
-        /^showui:\s+ORIGINAL \(ShowUI asks the phone for maps:\/car\/instrumentcluster\)$/m.test(r.out) && /pristine/.test(r.out), r.out);
+        /^showui:\s+ORIGINAL \(ShowUI asks the phone for maps:\/car\/instrumentcluster\)$/m.test(r.out) &&
+        /^fps:\s+ORIGINAL \(the phone may send the cluster map 60 frames a second\)$/m.test(r.out) && /pristine/.test(r.out), r.out);
+    ok('stock max FPS bytes are the proven ones, the constant 60', rangesAre(FPS, SRCBUF, 1) && SRCBUF.readUInt32LE(0x2a2c50) === 60, JSON.stringify(rangeBytes(FPS, SRCBUF)));
     ok('stock map URL bytes are the proven ones', mapUrlIs(SRCBUF, 1), JSON.stringify(mapUrlBytes(SRCBUF)));
     ok('stock ShowUI URL bytes are the proven ones', showUiIs(SRCBUF, 1), JSON.stringify(rangeBytes(SHOWUI, SRCBUF)));
-    ok('status: proven, version 22.28.3', /proven:\s+yes/.test(r.out) && /version:\s+22\.28\.3/.test(r.out), r.out);
+    ok('status: version 22.28.3, no list of builds named', !/proven:/.test(r.out) && /version:\s+22\.28\.3/.test(r.out), r.out);
     ok('stock res immediates are the proven ones', JSON.stringify(resImmediates(SRCBUF)) === JSON.stringify(RES_STOCK), JSON.stringify(resImmediates(SRCBUF)));
 
     r = run(['verify', '--target', tgt]);
     ok('verify: original exits 0, self-start off, res stock, map URL off, ShowUI URL stock', r.code === 0 &&
-        /variant original, sink original \(AVB 15\), self-start off, res stock, map URL off, ShowUI URL stock$/m.test(r.out), r.out);
+        /variant original, sink original \(AVB 15\), self-start off, res stock, map URL off, ShowUI URL stock, max FPS stock$/m.test(r.out), r.out);
 
-    /* The app's patch (high, stock AVB sink, default geometry): this
-     * version's plan laid over stock is byte for byte the patch 0.10.4-0.10.5
-     * wrote, as run on the car; that without the ShowUI URL edit, the patch
-     * 0.9.11-0.10.1 wrote, with the URL with ETA in place of the map URL, the
-     * one 0.10.2-0.10.3 wrote, and with the safe area 476x306, the one 0.10.6
-     * wrote. */
+    /* The app's patch (high, stock AVB sink, default geometry): the patch
+     * 0.10.4-0.10.5 wrote, as run on the car; that without the ShowUI URL
+     * edit, the patch 0.9.11-0.10.1 wrote, with the URL with ETA in place of
+     * the map URL, the one 0.10.2-0.10.3 wrote, and with the safe area
+     * 476x306, the one 0.10.6 wrote. This version's plan laid over stock is
+     * that patch with its safe area, 8x368 at (534,72), and the ShowUI URL
+     * asking for the map alone. */
     function shaOf(b) { return crypto.createHash('sha256').update(b).digest('hex'); }
     r = plan(tgt, ['--panel', 'high']);
     var appPatch = r.plan ? require('../carplay_patch.js').overlay(SRCBUF, fs.readFileSync(r.plan, 'utf8')) : { err: 'no plan' };
-    ok('the app\'s plan laid over stock: the patch 0.10.4-0.10.5 wrote, the file untouched', r.code === 0 && !appPatch.err &&
-        shaOf(appPatch.buf) === 'a241b0e9af9ac1eada5c5ebcf9fab06669a155376b0a5c70cd85f3c1459a88b5' && sha256(tgt) === ORIG_SHA, r.out + (appPatch.err || ''));
+    ok('the app\'s plan: made, the file untouched', r.code === 0 && !appPatch.err && sha256(tgt) === ORIG_SHA, r.out + (appPatch.err || ''));
+    ok('the app\'s plan: the max FPS edit at 0x207a24, 30 frames a second', r.plan && fs.readFileSync(r.plan, 'utf8').split('\n').indexOf('edit fps-1 207a24 e8776bffff8b00 b81e0000006690') >= 0 &&
+        /"writes":\{[^}]*"fps":true/.test(r.out), r.out);
+    var ov = r.plan ? run(['overlay', '--target', tgt, '--plan', r.plan]) : { out: '' };
+    ok('the app\'s plan laid over stock reads the max FPS patched', /^fps:\s+PATCHED \(the phone may send the cluster map 30 frames a second\)$/m.test(ov.out) &&
+        /^overlay:\s+ok$/m.test(ov.out), ov.out);
 
-    /* An earlier release's patch of the file: the same bytes. */
+    /* An earlier release's patch of the file. */
     r = run(['apply', '--target', tgt, '--panel', 'high', '--yes']);
     ok('an earlier release\'s app patch: the patch 0.10.4-0.10.5 wrote', r.code === 0 && sha256(tgt) === 'a241b0e9af9ac1eada5c5ebcf9fab06669a155376b0a5c70cd85f3c1459a88b5', sha256(tgt));
+    ok('the app\'s plan laid over stock: that patch with this version\'s safe area and the ShowUI URL the map alone', !appPatch.err &&
+        appPatch.buf.equals(withRanges(FPS, withShowUi(withRes(fs.readFileSync(tgt), RES_DEFAULT), 3), 2)) && showUiIs(appPatch.buf, 3) && rangesAre(FPS, appPatch.buf, 2) &&
+        JSON.stringify(resImmediates(appPatch.buf)) === JSON.stringify(RES_DEFAULT), JSON.stringify(resImmediates(appPatch.buf || SRCBUF)));
     ok('the app\'s patch without the ShowUI URL edit: the patch 0.9.11-0.10.1 wrote', shaOf(asRelease(fs.readFileSync(tgt), 'map')) ===
         '035c35a40fae0af00ef4bd5ff69d3ce7ff00202d6ad99d770d8b6f1fdc8bed05');
     ok('the app\'s patch with the URL with ETA: the patch 0.10.2-0.10.3 wrote', shaOf(asRelease(fs.readFileSync(tgt), 'eta')) ===
@@ -189,14 +212,14 @@ try {
     ok('map URL ranges patched', mapUrlIs(fs.readFileSync(tgt), 2), JSON.stringify(mapUrlBytes(fs.readFileSync(tgt))));
     ok('ShowUI URL ranges patched', showUiIs(fs.readFileSync(tgt), 2), JSON.stringify(rangeBytes(SHOWUI, fs.readFileSync(tgt))));
     ok('res immediates advertise 1088x480 at 138x61mm, safe 504x368 at 286,72',
-        JSON.stringify(resImmediates(fs.readFileSync(tgt))) === JSON.stringify(RES_DEFAULT), JSON.stringify(resImmediates(fs.readFileSync(tgt))));
+        JSON.stringify(resImmediates(fs.readFileSync(tgt))) === JSON.stringify(RES_EARLIER), JSON.stringify(resImmediates(fs.readFileSync(tgt))));
     r = run(['status', '--target', tgt]);
-    ok('status: avb mode is SELF-START + sink ORIGINAL + res PATCHED + mapurl PATCHED + showui PATCHED', /selfstart:\s+SELF-START/.test(r.out) && /sink:\s+ORIGINAL/.test(r.out) && /res:\s+PATCHED \(IC_HIGH advertises 1088x480 at 138x61mm, safe 504x368 at 286,72\)/.test(r.out) &&
+    ok('status: avb mode is SELF-START + sink ORIGINAL + res PATCHED + mapurl PATCHED + showui PATCHED WITH ETA', /selfstart:\s+SELF-START/.test(r.out) && /sink:\s+ORIGINAL/.test(r.out) && /res:\s+PATCHED \(IC_HIGH advertises 1088x480 at 138x61mm, safe 504x368 at 286,72\)/.test(r.out) &&
         /^mapurl:\s+PATCHED \(the phone streams the cluster map from connect: maps:\/car\/instrumentcluster\/map\)$/m.test(r.out) &&
-        /^showui:\s+PATCHED \(ShowUI asks the phone for maps:\/car\/instrumentcluster\?showETA=yes, with the arrival-time card\)$/m.test(r.out), r.out);
+        /^showui:\s+PATCHED WITH ETA \(ShowUI asks the phone for maps:\/car\/instrumentcluster\?showETA=yes; the patch writes maps:\/car\/instrumentcluster\/map\)$/m.test(r.out), r.out);
     ok('status: our patch alone is not foreign', /^foreign:\s+no$/m.test(r.out), r.out);
     r = run(['verify', '--target', tgt]);
-    ok('verify: high avb exits 0 with res 1088x480, the map URL on and the ShowUI URL with ETA', r.code === 0 && /res 1088x480, map URL on, ShowUI URL with ETA$/m.test(r.out), r.out);
+    ok('verify: high avb exits 0 with res 1088x480, the map URL on and the ShowUI URL with ETA', r.code === 0 && /res 1088x480, map URL on, ShowUI URL with ETA, max FPS stock$/m.test(r.out), r.out);
     r = plan(tgt, ['--panel', 'high']);
     ok('plan refuses a patched file: it needs the pristine build on disk, no plan written', r.code !== 0 && /in memory needs the pristine build on disk/.test(r.out) && !r.plan, r.out);
 
@@ -261,11 +284,53 @@ try {
     run(['revert', '--target', tgt, '--yes']);
     ok('revert after udp mode restores original', sha256(tgt) === ORIG_SHA);
 
-    /* a tampered build is refused for a plan */
-    var tampered = Buffer.from(SRCBUF); tampered[0x1000] ^= 0xff;
-    var tt = path.join(dir, 'carplay_tampered'); fs.writeFileSync(tt, tampered);
-    r = plan(tt, ['--panel', 'high']);
-    ok('tampered build: plan refused', r.code !== 0 && /pristine build/.test(r.out) && !r.plan, r.out);
+    /* carplay 22.28.3's build-id with other bytes than the shipped file: the
+     * locator's checks at the sites decide, not the whole file's SHA-256;
+     * probe names the part that differs. */
+    var other = path.join(dir, 'other');
+    function otherFile(edit) { var b = Buffer.from(SRCBUF); edit(b); fs.writeFileSync(other, b); return sha256(other); }
+    [['another .gnu_debuglink CRC, which no segment loads', function (b) { b[0x352448] ^= 0x5a; }, 'the bytes no segment loads'],
+     ['a code byte away from the sites', function (b) { b[0x1000] ^= 0xff; }, 'loaded segment 1 (r-x, file 0x0-0x338d21)']].forEach(function (m) {
+        var oSha = otherFile(m[1]);
+        r = run(['status', '--target', other]);
+        ok(m[0] + ': status pristine', /known:\s+yes, pristine/.test(r.out), r.out);
+        r = run(['probe', other]);
+        ok(m[0] + ': probe names the part that differs, patchable', new RegExp('^differs:\\s+' + m[2].replace(/[()]/g, '\\$&') + '$', 'm').test(r.out) &&
+            /^patchable:\s+yes$/m.test(r.out), r.out);
+        r = plan(other, ['--panel', 'high']);
+        ok(m[0] + ': planned in memory, the file untouched', r.code === 0 && !!r.plan && sha256(other) === oSha, r.out);
+    });
+    /* geometry immediates the classifier reads as stock holding other bytes
+     * than the shipped file: this tool's safe area (504x368 at 286,72) over a
+     * stock geometry, as another tool's restore of its own backup leaves it
+     * (the file reported in #245), and another physical size. The locator's
+     * checks decide: planned, the file untouched. */
+    [['this tool\'s safe area over a stock geometry', function (b) {
+        Buffer.from('00000000f8010000', 'hex').copy(b, 0x20ca66); Buffer.from('700100001e014800', 'hex').copy(b, 0x20ca74); },
+        'fed8e394ffd1aa1da24b4a537409d58723cf6e8c67b78f97967a6d43c0cc7b37'],
+     ['another physical size', function (b) { b[0x20ca36] ^= 0x01; }, null]].forEach(function (m) {
+        var siteSha = otherFile(m[1]);
+        if (m[2]) ok(m[0] + ': the file reported in #245', siteSha === m[2], siteSha);
+        r = run(['status', '--target', other]);
+        ok(m[0] + ': status pristine, res ORIGINAL', /known:\s+yes, pristine/.test(r.out) && /^res:\s+ORIGINAL/m.test(r.out), r.out);
+        r = run(['probe', other]);
+        ok(m[0] + ': probe patchable, no differs line (the bytes are at a site)', !/^differs:/m.test(r.out) && /^patchable:\s+yes$/m.test(r.out), r.out);
+        r = plan(other, ['--panel', 'high']);
+        ok(m[0] + ': planned in memory, the file untouched', r.code === 0 && !!r.plan && sha256(other) === siteSha, r.out);
+    });
+    /* the shipped file: no differs line */
+    r = run(['probe', tgt]);
+    ok('the shipped file: probe prints no differs line', r.code === 0 && !/^differs:/m.test(r.out), r.out);
+    /* a loaded segment fewer than the shipped file: the count named */
+    (function () {
+        var loc = require('../carplay_locate.js'), S = require('../carplay_patch.js').SHIPPED['5de62156575d737391ea42254e778a97dbbb51f8'];
+        var b = Buffer.from(SRCBUF), phoff = b.readUInt32LE(0x20), n = b.readUInt16LE(0x38), es = b.readUInt16LE(0x36), last = -1;
+        for (var i = 0; i < n; i++) if (b.readUInt32LE(phoff + i * es) === 1) last = i;
+        b.writeUInt32LE(0, phoff + last * es);
+        var d = loc.partsDiffering(S, b);
+        ok('a loaded segment fewer: the count named', JSON.stringify(d) === JSON.stringify(['loaded segments: 1, the shipped file has 2']), JSON.stringify(d));
+    })();
+    fs.unlinkSync(other);
 
     /* A binary of the backup's build the locator does not recognise: revert
      * writes the whole backup. */
@@ -377,10 +442,10 @@ try {
     fs.writeFileSync(e1234, SRCBUF);
     run(['apply', '--target', e1234, '--panel', 'high', '--yes']);
     var full = fs.readFileSync(e1234);
-    [['pre-map-URL patch', 'none', /^mapurl:\s+ORIGINAL /m, /map URL off, ShowUI URL stock$/m],
-     ['0.9.11-0.10.1 patch', 'map', /^mapurl:\s+PATCHED \(the phone streams the cluster map from connect: maps:\/car\/instrumentcluster\/map\)$/m, /map URL on, ShowUI URL stock$/m],
+    [['pre-map-URL patch', 'none', /^mapurl:\s+ORIGINAL /m, /map URL off, ShowUI URL stock, max FPS stock$/m],
+     ['0.9.11-0.10.1 patch', 'map', /^mapurl:\s+PATCHED \(the phone streams the cluster map from connect: maps:\/car\/instrumentcluster\/map\)$/m, /map URL on, ShowUI URL stock, max FPS stock$/m],
      ['0.10.2-0.10.3 patch', 'eta', /^mapurl:\s+PATCHED WITH ETA \(the phone streams the cluster map from connect: maps:\/car\/instrumentcluster\/map\?showETA=yes; the patch writes maps:\/car\/instrumentcluster\/map\)$/m,
-        /map URL on with ETA, ShowUI URL stock$/m]].forEach(function (t) {
+        /map URL on with ETA, ShowUI URL stock, max FPS stock$/m]].forEach(function (t) {
         var rel = asRelease(full, t[1]);
         fs.writeFileSync(e1234, rel);
         r = run(['status', '--target', e1234]);
@@ -459,8 +524,8 @@ try {
     foreign[MAPURL[0][0] + 4] ^= 0x20;
     fs.writeFileSync(e1234, foreign);
     r = run(['status', '--target', e1234]);
-    ok('foreign map URL bytes: NOT APPLIED, the build still known', /^mapurl:\s+NOT APPLIED \(map URL: log string not found\)$/m.test(r.out) &&
-        /known:\s+yes, modified build/.test(r.out), r.out);
+    ok('foreign map URL bytes: NOT APPLIED, the build pristine (the locator decides)', /^mapurl:\s+NOT APPLIED \(map URL: log string not found\)$/m.test(r.out) &&
+        /known:\s+yes, pristine/.test(r.out), r.out);
     r = run(['apply', '--target', e1234, '--panel', 'high', '--yes']);
     ok('foreign map URL bytes: an earlier release\'s patch holds the other edits, those bytes as found', r.code === 0 &&
         JSON.stringify(mapUrlBytes(fs.readFileSync(e1234))) === JSON.stringify(mapUrlBytes(foreign)), r.out);
@@ -473,8 +538,8 @@ try {
     foreign[SHOWUI[0][0] + 40] ^= 0x20;
     fs.writeFileSync(e1234, foreign);
     r = run(['status', '--target', e1234]);
-    ok('foreign ShowUI log text bytes: NOT APPLIED, the build still known', /^showui:\s+NOT APPLIED \(ShowUI URL: ShowUI not called with the alternate display URL\)$/m.test(r.out) &&
-        /known:\s+yes, modified build/.test(r.out), r.out);
+    ok('foreign ShowUI log text bytes: NOT APPLIED, the build pristine (the locator decides)', /^showui:\s+NOT APPLIED \(ShowUI URL: ShowUI not called with the alternate display URL\)$/m.test(r.out) &&
+        /known:\s+yes, pristine/.test(r.out), r.out);
     r = run(['apply', '--target', e1234, '--panel', 'high', '--yes']);
     ok('foreign ShowUI log text bytes: an earlier release\'s patch holds the other edits, those bytes as found', r.code === 0 &&
         JSON.stringify(rangeBytes(SHOWUI, fs.readFileSync(e1234))) === JSON.stringify(rangeBytes(SHOWUI, foreign)), r.out);
@@ -490,17 +555,22 @@ try {
     r = overlaid(pt, ['--panel', 'mid']);
     ok('plan mid: the stock geometry', r.code === 0 && /res:\s+ORIGINAL/.test(r.out), r.out);
     r = overlaid(pt, ['--panel', 'high', '--res', '800x360']);
-    ok('plan --res 800x360: at 138x61mm with the safe area scaled', r.code === 0 && /res:\s+PATCHED \(IC_HIGH advertises 800x360 at 138x61mm, safe 371x276 at 210,54\)/.test(r.out), r.out);
+    ok('plan --res 800x360: at 138x61mm with the safe area scaled', r.code === 0 && /res:\s+PATCHED \(IC_HIGH advertises 800x360 at 138x61mm, safe 6x276 at 393,54\)/.test(r.out), r.out);
     r = overlaid(pt, ['--panel', 'high', '--res', '1920x1080']);
     ok('plan --res 1920x1080: labelled by its size, not stock', r.code === 0 && /res:\s+PATCHED \(IC_HIGH advertises 1920x1080 at 138x61mm/.test(r.out), r.out);
     r = overlaid(pt, ['--panel', 'high', '--safe', 'full']);
     ok('plan --safe full: the full-frame safe area', r.code === 0 && /safe 1088x480 at 0,0/.test(r.out), r.out);
     r = overlaid(pt, ['--panel', 'high', '--safe', '600x400+244+40']);
     ok('plan --safe WxH+X+Y: that safe area', r.code === 0 && /safe 600x400 at 244,40/.test(r.out), r.out);
+    r = overlaid(pt, ['--panel', 'high']);
+    ok('plan: the default safe area, 8x368 at 534,72', r.code === 0 && /res:\s+PATCHED \(IC_HIGH advertises 1088x480 at 138x61mm, safe 8x368 at 534,72\)/.test(r.out), r.out);
+    r = overlaid(pt, ['--panel', 'high', '--safe', '504x368+286+72']);
+    ok('plan --safe 504x368+286+72: the safe area earlier releases wrote, as asked', r.code === 0 && /safe 504x368 at 286,72/.test(r.out), r.out);
     [[['--panel', 'high', '--res', '719x320'], /out of range/, 'odd --res'],
      [['--panel', 'mid', '--res', '720x320'], /--panel high/, '--res with --panel mid'],
      [['--panel', 'high', '--res'], /--res needs/, '--res without a value'],
      [['--panel', 'high', '--safe', '600x400+500+40'], /out of range/, '--safe outside the frame'],
+     [['--panel', 'high', '--safe', '7x368+534+72'], /out of range: at least 8x16/, '--safe narrower than 8'],
      [['--panel', 'high', '--safe', '600x400'], /--safe needs/, 'malformed --safe'],
      [['--panel', 'mid', '--safe', 'full'], /--panel high/, '--safe with --panel mid']].forEach(function (t) {
         r = plan(pt, t[0]);
@@ -587,14 +657,14 @@ try {
         /sink:\s+slot 0x2a20b0 \(59 bytes\): ORIGINAL/.test(r.out) &&
         /selfstart:\s+call 0x18176c in onSuggestUi 0x1816f0 \(setStreamStatus 0x181560, requestStream 0x181810\): ORIGINAL/.test(r.out) &&
         /res:\s+immediates 0x20ca32 0x20ca54 0x20ca66 0x20ca74 \(builder 0x20ca30\): ORIGINAL/.test(r.out) &&
-        /proven:\s+yes, carplay 22\.28\.3/.test(r.out) && /patchable:\s+yes/.test(r.out) && /build-id:\s+5de62156/.test(r.out), r.out);
+        !/proven:/.test(r.out) && /patchable:\s+yes/.test(r.out) && /build-id:\s+5de62156/.test(r.out), r.out);
     ok('probe: the file untouched', sha256(SRC) === ORIG_SHA && fs.statSync(SRC).mtime.getTime() === before);
     r = run(['probe', bc]);
     ok('probe: a damaged site makes the build not patchable, with the reason', /patchable:\s+no — self-start: call has no AVAILABLE argument/.test(r.out), r.out);
 
-    /* A build outside the proven list (another build-id) with every site
-     * stock: planned only with --unproven; an earlier release's patch of it
-     * verifies and reverts byte-exact. */
+    /* A build no list names (another build-id) with every site stock:
+     * planned as any other; an earlier release's patch of it verifies and
+     * reverts byte-exact. */
     var other = Buffer.from(SRCBUF);
     var bid = other.indexOf(Buffer.from('5de62156575d737391ea42254e778a97dbbb51f8', 'hex'));
     other[bid] ^= 0xff;
@@ -602,22 +672,21 @@ try {
     var ot = path.join(dir, 'carplay_other');
     fs.writeFileSync(ot, other);
     r = run(['status', '--target', ot]);
-    ok('unproven build: pristine by its stock sites, not proven, its version, the URL edits found', /known:\s+yes, pristine build a2e62156/.test(r.out) &&
-        /proven:\s+no/.test(r.out) && /version:\s+22\.28\.3/.test(r.out) && /^mapurl:\s+ORIGINAL/m.test(r.out) && /^showui:\s+ORIGINAL/m.test(r.out), r.out);
+    ok('another build: pristine by its stock sites, its version, the URL edits found', /known:\s+yes, pristine build a2e62156/.test(r.out) &&
+        !/proven:/.test(r.out) && /version:\s+22\.28\.3/.test(r.out) && /^mapurl:\s+ORIGINAL/m.test(r.out) && /^showui:\s+ORIGINAL/m.test(r.out), r.out);
     r = plan(ot, ['--panel', 'high']);
-    ok('unproven build: plan without --unproven refuses, no plan', r.code !== 0 && /is not a proven build; pass --unproven/.test(r.out) && !r.plan, r.out);
-    r = plan(ot, ['--panel', 'high', '--unproven']);
     var summary = null; try { summary = JSON.parse(r.out.trim().split('\n').pop()); } catch (e) {}
-    ok('unproven build: plan with --unproven made, the build not proven', r.code === 0 && !!r.plan && !!summary && summary.provenBuild === false, r.out);
+    ok('another build: planned without --unproven, its build and version in the summary, no list named', r.code === 0 && !!r.plan && !!summary &&
+        summary.build === 'a2e62156575d737391ea42254e778a97dbbb51f8' && summary.version === 'carplay 22.28.3' && !('provenBuild' in summary) && summary.coding === 'ok', r.out);
     r = run(['apply', '--target', ot, '--panel', 'high', '--sink', 'udp://127.0.0.1:20557?mime_type=video/H264', '--unproven', '--yes']);
-    ok('unproven build: an earlier release\'s patch holds every edit', r.code === 0 && mapUrlIs(fs.readFileSync(ot), 2) && showUiIs(fs.readFileSync(ot), 2), r.out);
+    ok('another build: an earlier release\'s patch holds every edit', r.code === 0 && mapUrlIs(fs.readFileSync(ot), 2) && showUiIs(fs.readFileSync(ot), 2), r.out);
     var od = diffs(other, fs.readFileSync(ot));
-    ok('unproven build: the diff stays in the edit regions', od.length > 0 && od.every(function (x) {
+    ok('another build: the diff stays in the edit regions', od.length > 0 && od.every(function (x) {
         return (x >= SLOT && x < SLOT + 4) || (x >= SINK && x < SINK + SINK_LEN) || (x >= CALL && x < CALL + CALL_LEN) || inResRegion(x) || inUrls(x); }));
     r = run(['verify', '--target', ot]);
-    ok('unproven build: verify passes, map URL on, ShowUI URL with ETA', r.code === 0 && /IC_HIGH, sink udp:\/\/127\.0\.0\.1:20557/.test(r.out) && /map URL on, ShowUI URL with ETA$/m.test(r.out), r.out);
+    ok('another build: verify passes, map URL on, ShowUI URL with ETA', r.code === 0 && /IC_HIGH, sink udp:\/\/127\.0\.0\.1:20557/.test(r.out) && /map URL on, ShowUI URL with ETA, max FPS stock$/m.test(r.out), r.out);
     r = run(['revert', '--target', ot, '--yes']);
-    ok('unproven build: revert restores it byte-exact', r.code === 0 && fs.readFileSync(ot).equals(other), r.out);
+    ok('another build: revert restores it byte-exact', r.code === 0 && fs.readFileSync(ot).equals(other), r.out);
 
     /* A backup of another build is never restored over the target. */
     fs.writeFileSync(tgt, SRCBUF);
@@ -634,11 +703,9 @@ try {
     try { fs.readdirSync(dir).forEach(function (f) { fs.unlinkSync(path.join(dir, f)); }); fs.rmdirSync(dir); } catch (e) {}
 }
 
-/* The cluster-coding gate and the patch record: a car not coded
- * KI_KOMBI_VARIANT 7, or whose coding cannot be read, is planned only with
- * --unproven, the plan's summary saying how the coding read; a revert of an
- * earlier release's patch records whether it ran healthy, with the URLs and
- * the geometry it held. */
+/* The cluster coding and the patch record: the plan's summary says how the
+ * coding read; a revert of an earlier release's patch records whether it ran
+ * healthy, with the URLs and the geometry it held. */
 function codingAndRecord() {
     var r, ct = path.join(dir, 'carplay_coding');
     function fresh() {
@@ -661,25 +728,40 @@ function codingAndRecord() {
     try {
         fresh();
         r = run(['status', '--target', ct]);
-        ok('coding: status names it', /^coding:\s+KI_KOMBI_VARIANT 7$/m.test(r.out), r.out);
+        ok('coding: status names it', /^coding:\s+kombi high_4_1$/m.test(r.out), r.out);
         r = plan(ct, ['--panel', 'high']);
-        ok('coding: variant 7, the plan says the coding is ok, the build proven', r.code === 0 && !!r.plan && (summaryOf(r.out) || {}).coding === 'ok' &&
-            (summaryOf(r.out) || {}).provenBuild === true, r.out);
-        [[function () { car.coding(9); }, 'KI_KOMBI_VARIANT 9 is not the proven cluster coding (7)', /^coding:\s+KI_KOMBI_VARIANT 9$/m, 'refused'],
-         [function () { car.coding(7, 0x0b); }, 'the cluster coding cannot be read (coding not valid (flags 0xb))', /^coding:\s+unreadable \(coding not valid/m, 'unreadable'],
-         [function () { car.coding(null); }, 'the cluster coding cannot be read', /^coding:\s+unreadable \(.* unreadable\)$/m, 'unreadable']].forEach(function (c) {
+        ok('coding: variant 7, the plan says the coding is ok', r.code === 0 && !!r.plan && (summaryOf(r.out) || {}).coding === 'ok', r.out);
+        /* KI_KOMBI_VARIANT 7 and a coding that cannot be read (as 7) are
+         * planned, the summary naming the coding; 0 (no cluster display)
+         * and every other cluster are refused, --unproven (what earlier
+         * releases' records pass) or not. */
+        ok('coding: variant 7, the summary names it', (summaryOf(r.out) || {}).variant === 7, r.out);
+        [[function () { car.coding(7, 0x0b); }, /^coding:\s+unreadable \(.* holds nothing\)$/m],
+         [function () { car.coding(null); }, /^coding:\s+unreadable \(.* unreadable\)$/m]].forEach(function (c) {
             fresh();
             c[0]();
             r = run(['status', '--target', ct]);
-            ok('coding: status reads ' + c[2], c[2].test(r.out), r.out);
+            ok('coding: status reads ' + c[1], c[1].test(r.out), r.out);
             r = plan(ct, ['--panel', 'high']);
-            ok('coding: plan refused (' + c[1] + '), no plan, nothing written', r.code !== 0 && r.out.indexOf('refusing: ' + c[1]) >= 0 && /pass --unproven/.test(r.out) &&
-                !r.plan && sha256(ct) === ORIG_SHA && !fs.existsSync(ct + '.woc-orig') && rec() === 'none', r.out);
-            r = plan(ct, ['--panel', 'high', '--unproven']);
-            ok('coding: with --unproven (the Patch button) planned, the coding ' + c[3], r.code === 0 && !!r.plan && (summaryOf(r.out) || {}).coding === c[3] &&
-                sha256(ct) === ORIG_SHA, r.out);
+            var sum = summaryOf(r.out) || {};
+            ok('coding: ' + c[1] + ' planned as 7, the coding unreadable', r.code === 0 && !!r.plan && sum.coding === 'unreadable' && sum.variant === null &&
+                sha256(ct) === ORIG_SHA && rec() === 'none', r.out);
             car.coding(7);
         });
+        [[0, 'not supported on this car (kombi nicht_aktiv: no cluster display is coded)'],
+         [9, 'built in on this cluster (kombi ic_box_high: CarPlay and Android Auto stream the cluster map themselves)'],
+         [10, 'built in on this cluster (kombi ic_box_mid: CarPlay and Android Auto stream the cluster map themselves)'],
+         [1, 'not supported on this cluster (kombi high_35up; the map is made for high_4_1)'],
+         [2, 'not supported on this cluster (kombi mid_35up_apix; the map is made for high_4_1)']].forEach(function (c) {
+            fresh();
+            car.coding(c[0]);
+            [[], ['--unproven']].forEach(function (extra) {
+                r = plan(ct, ['--panel', 'high'].concat(extra));
+                ok('coding: KI_KOMBI_VARIANT ' + c[0] + ' refused' + (extra.length ? ' with --unproven too' : '') + ', no plan, nothing written',
+                    r.code !== 0 && r.out.indexOf('error: refusing: ' + c[1] + '\n') >= 0 && !r.plan && sha256(ct) === ORIG_SHA, r.out);
+            });
+        });
+        car.coding(7);
 
         /* An earlier release's first patch, recorded on trial: its revert
          * leaves no healthy mark. */
@@ -693,7 +775,8 @@ function codingAndRecord() {
         run(['apply', '--target', ct, '--panel', 'high', '--yes']);
         record.write(ct, { patched: true, proven: true });
         r = run(['revert', '--target', ct, '--yes']);
-        var HEALTHY = { patched: false, healthy: true, mapurl: 'maps:/car/instrumentcluster/map', showui: 'maps:/car/instrumentcluster?showETA=yes', res: GEOM_KEY };
+        /* the ShowUI URL with ETA is not what this version writes: false */
+        var HEALTHY = { patched: false, healthy: true, mapurl: 'maps:/car/instrumentcluster/map', showui: false, res: GEOM_KEY };
         ok('record: its revert remembers it ran healthy, with the URLs', r.code === 0 && sha256(ct) === ORIG_SHA && rec() === want(HEALTHY), r.out + rec());
         r = run(['revert', '--target', ct, '--yes']);
         ok('record: a revert with nothing to do keeps that', /already at the original/.test(r.out) && rec() === want(HEALTHY), r.out + rec());
@@ -716,7 +799,7 @@ function codingAndRecord() {
         record.write(ct, { patched: true, proven: true });
         r = run(['revert', '--target', ct, '--yes']);
         ok('record: the revert of a healthy patch with 0.10.6\'s safe area records that geometry', r.code === 0 && sha256(ct) === ORIG_SHA &&
-            rec() === want({ patched: false, healthy: true, mapurl: 'maps:/car/instrumentcluster/map', showui: 'maps:/car/instrumentcluster?showETA=yes', res: GEOM_KEY_0106 }), r.out + rec());
+            rec() === want({ patched: false, healthy: true, mapurl: 'maps:/car/instrumentcluster/map', showui: false, res: GEOM_KEY_0106 }), r.out + rec());
     } finally {
         car.coding(7);
         [ct, ct + '.woc-orig', ct + '.woc-orig.json', record.recordPath(ct)].forEach(function (f) { try { fs.unlinkSync(f); } catch (e) {} });

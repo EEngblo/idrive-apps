@@ -8,7 +8,9 @@
  * guide hold is asked for. The HUD's is made while the HUD is on, beside
  * the cluster's. Off, nothing
  * of it exists: no connection, no layer, no thread, no copy. With neither,
- * wants_frames() is false: the capture decodes without pictures.
+ * wants_frames() is false: the capture decodes without pictures. With
+ * feeds none of which is seen (MapFeed "Unseen"), unseen() is true: the
+ * capture makes kUnseenFps pictures a second (picture_pace.h).
  *
  * Each feed is its own connection to the cluster renderer and its own
  * layer, so each slot is asked for, held and released on its own. A new
@@ -19,8 +21,10 @@
  * the cluster's last frame and the HUD's last scaled one again, with no
  * copy and no scaling, so both layers stay fed. cluster-render writes the
  * HUD's frames from the HUD's share of the upload budget (its README.md
- * "Upload budget"), never packed: a frame goes while the share has any
- * allowance left, into debt, and waits while it is in debt.
+ * "Upload budget"): a frame goes while the share has any allowance left,
+ * exact, into debt, or as packed 4x4 blocks while it moves and the
+ * cluster's writes wait (pan_blocks, as the cluster's), and waits while the
+ * share is in debt.
  *
  * The HUD alone takes each frame itself, without a copy, with the whole
  * upload budget, at most hud_fps a second, and repeats as with the cluster.
@@ -28,7 +32,8 @@
  *
  * The app's status is the cluster's (state off while it is off), with the
  * HUD's own state beside it (FeedStatus::hud_state): off, disabled as
- * cluster-render reports it, or its feed's state. */
+ * cluster-render reports it, or its feed's state; and bmw_route while BMW's
+ * own route keeps both away (set_bmw_route). */
 #ifndef WOC_MAP_FEEDS_H
 #define WOC_MAP_FEEDS_H
 
@@ -40,6 +45,7 @@
 #include <vector>
 
 #include "map_feed.h"
+#include "turn_card.h"
 
 namespace woc {
 
@@ -52,9 +58,17 @@ public:
     /* The cluster and the HUD on or off, each at once. */
     void set_cluster(bool on);
     void set_hud(bool on);
+    /* While BMW's own route guides (GuidanceLink::bmw_route) neither feed
+     * exists, whatever the settings, so the cluster and the HUD show BMW's
+     * map and route; after, each is back as its setting says. */
+    void set_bmw_route(bool on);
     /* A feed takes frames: the cluster's, or the HUD's with its layer made
      * and not disabled. */
     bool wants_frames() const;
+    /* Of those, none is seen (MapFeed::unseen): the pictures go down to
+     * kUnseenFps a second (picture_pace.h) until one is. */
+    bool unseen() const;
+    void set_picture_coming(bool coming);
     /* The HUD map's size and place as asked, kept for a HUD feed made
      * later; the status has the place as far as the HUD's feed puts it. */
     void set_hud_width(unsigned pct);
@@ -66,10 +80,22 @@ public:
     int hud_offset_y() const { return base_.hud_offset_y; }
     /* The cluster map layer's guide_hold. */
     void set_guide_hold(bool hold);
+    /* The turn card over the cluster's map (turn_card.h): the manoeuvre it
+     * shows (kind None: none) and where (top: at the top of the map; else
+     * below the phone's position arrow), or no card at all while !on. Kept
+     * for a cluster feed made later. */
+    void set_turn_card(bool on, bool top);
+    void set_maneuver(const Maneuver &m);
+    const Maneuver &maneuver() const { return maneuver_; }
 
-    /* For poll(): one entry per feed, appended. */
+    /* For poll(): each feed's renderer socket and scale-worker wakeup fd, appended. */
     size_t poll_fds(std::vector<pollfd> *fds) const;
     void poll(int64_t now_ms);
+    /* Polls each feed using revents from fds[first..]; returns true when any
+     * renderer socket reported input/hangup/error or its connection changed. */
+    bool poll(int64_t now_ms, const std::vector<pollfd> &fds, size_t first);
+    bool connected() const;
+    bool scaling_busy() const;
     /* Until poll() has work for a feed that scales (the HUD's, or the
      * cluster's while hosted): a scaled frame to take, or the next one due
      * (-1: none). */
@@ -97,6 +123,9 @@ public:
 
     /* The cluster's feed while there is one, else null. */
     MapFeed *cluster() { return cluster_.get(); }
+    /* A map on the cluster for the turn card to go over: the cluster's feed,
+     * the phone's stream live and its picture shown. */
+    bool card_has_map() const { return cluster_ && live_ && !frozen_ && picture_ == Picture::Shown; }
     /* The HUD's feed while there is one, else null. */
     MapFeed *hud_feed() { return hud_.get(); }
 
@@ -105,15 +134,21 @@ private:
     void follow();
     /* The HUD's copy of the newest picture, when it is due. */
     void feed_hud(int64_t now_ms);
+    /* The card the settings and the manoeuvre make, to the cluster's feed. */
+    void send_card();
 
     FeedConfig base_;
     unsigned hud_fps_;
     bool cluster_on_, hud_on_;
+    bool bmw_route_ = false;
     std::unique_ptr<MapFeed> cluster_, hud_;
     std::vector<uint8_t> copy_;   /* a picture on its way from one feed to the other */
     uint64_t id_ = 0;   /* the newest frame's */
     bool live_ = false, frozen_ = false;
     Picture picture_ = Picture::None;
+    bool card_on_ = false, card_top_ = false;
+    Maneuver maneuver_;
+    std::vector<uint8_t> card_;
 };
 
 }  // namespace woc

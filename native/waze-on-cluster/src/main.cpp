@@ -34,11 +34,16 @@
 #include <vector>
 
 #include "alt_screen.h"
+#include "card_choice.h"
 #include "config.h"
 #include "control.h"
 #include "opt_in.h"
 #include "guide_setting.h"
+#include "cluster_nav_view.h"
+#include "guidance_link.h"
+#include "turn_card_setting.h"
 #include "head_unit.h"
+#include "keys.h"
 #include "log.h"
 #include "block_pack.h"
 #include "map_feed.h"
@@ -67,7 +72,9 @@ namespace {
  * This version does not read it. */
 const char kUnreadLocalConf[] = "/var/opt/waze-on-cluster/waze-on-cluster.local.conf";
 
-std::string status_line(const FeedStatus &s)
+/* turn_card_blocked: why the turn card gets no manoeuvres
+ * (cluster_nav_view.h), "" when nothing keeps them away. */
+std::string status_line(const FeedStatus &s, const char *turn_card, const char *turn_card_blocked)
 {
     return "{\"ev\":\"status\",\"state\":" + json_escape(s.state) + ",\"target\":" + json_escape(s.target) +
            ",\"page\":" + json_escape(s.page) + ",\"reason\":" + json_escape(s.reason) +
@@ -80,13 +87,18 @@ std::string status_line(const FeedStatus &s)
            ",\"hud_width_pct\":" + std::to_string(s.hud_width_pct) +
            ",\"hud_x\":" + std::to_string(s.hud_offset_x) + ",\"hud_y\":" + std::to_string(s.hud_offset_y) +
            ",\"hud_keep_shown\":" + (s.hud_keep_shown ? "1" : "0") +
+           ",\"turn_card\":" + json_escape(turn_card) +
+           /* only while a cluster setting keeps the card's manoeuvres away */
+           (*turn_card_blocked ? ",\"turn_card_blocked\":" + json_escape(turn_card_blocked) : std::string()) +
+           /* only while BMW's own route keeps the map away */
+           (s.bmw_route ? ",\"bmw_route\":1" : "") +
            /* only while hosted: otherwise the line is as it always was */
            (s.hosted ? ",\"hosted\":1" : "") + "}";
 }
 
 class Server : public Control::Handler {
 public:
-    Server(MapFeeds *feeds, GuideSetting *guide) : feeds_(feeds), guide_(guide) {}
+    Server(MapFeeds *feeds, GuideSetting *guide, TurnCardSetting *card) : feeds_(feeds), guide_(guide), card_(card) {}
     void set_control(Control *c) { control_ = c; }
 
     /* cluster and hud turn the map on each off or on ("on"), hud also sizes
@@ -102,6 +114,27 @@ public:
         if (cmd == "guide" && hide != msg.end() && guide_->set(hide->second)) {
             log_info("guide: BMW's turn box %s while the map shows", guide_->hide() ? "hidden" : "shown");
             feeds_->set_guide_hold(guide_->hide());
+        } else if (cmd == "turn_card" && msg.count("mode") && card_->set(msg.at("mode"))) {
+            /* the turn card over the map off, or where it goes (turn_card_setting.h) */
+            log_info("turn card: %s", card_->name());
+            feeds_->set_turn_card(card_->mode() != TurnCardSetting::Off, card_->mode() == TurnCardSetting::Top);
+        } else if (cmd == "maneuver" && msg.count("kind")) {
+            /* a manoeuvre for the turn card, the app's example: shown over
+             * the navigation's until kind none comes, or for
+             * CardChoice::kExampleMs at most (card_choice.h) */
+            Maneuver m;
+            if (!maneuver_kind(msg.at("kind"), &m.kind)) {
+                log_warn("maneuver: unknown kind %s", msg.at("kind").c_str());
+            } else {
+                if (msg.count("distance"))
+                    m.distance = msg.at("distance");
+                if (msg.count("road"))
+                    m.road = msg.at("road");
+                if (msg.count("exit"))
+                    m.exit_deg = (int)std::strtol(msg.at("exit").c_str(), nullptr, 10) % 360;
+                choice_.set_example(m, now_ms());
+                show_maneuver();
+            }
         } else if (cmd == "cluster" && on != msg.end() && (on->second == "0" || on->second == "1")) {
             feeds_->set_cluster(on->second == "1");
         } else if (cmd == "hud" && (on != msg.end() || pct != msg.end() || hx != msg.end() || hy != msg.end() ||
@@ -152,6 +185,34 @@ public:
      * CID and the app's page is hidden. */
     void on_owner_gone() override {}
 
+    /* The navigation's next manoeuvre (guidance_link.h); none while it
+     * does not guide. */
+    void set_guided(const Maneuver &m)
+    {
+        choice_.set_guided(m);
+        show_maneuver();
+    }
+
+    /* Each pass of the main loop: the app's example ends once its time is
+     * up, whether or not the app's own end came. */
+    void tick(int64_t now)
+    {
+        if (choice_.expire(now)) {
+            log_info("turn card: the app's example ends");
+            show_maneuver();
+        }
+    }
+
+    void report_logs()
+    {
+        if (control_->owner_fd() < 0)
+            return;
+        std::vector<std::string> lines;
+        log_lines_since(&log_seq_, &lines);
+        for (const std::string &l : lines)
+            control_->send("{\"ev\":\"log\",\"line\":" + json_escape(l) + "}");
+    }
+
     void report(const std::string &status)
     {
         if (control_->owner_fd() < 0)
@@ -160,15 +221,18 @@ public:
             last_ = status;
             control_->send(status);
         }
-        std::vector<std::string> lines;
-        log_lines_since(&log_seq_, &lines);
-        for (const std::string &l : lines)
-            control_->send("{\"ev\":\"log\",\"line\":" + json_escape(l) + "}");
+        report_logs();
     }
 
 private:
+    /* The card shows the app's example while it lasts, the navigation's
+     * manoeuvre otherwise (card_choice.h). */
+    void show_maneuver() { feeds_->set_maneuver(choice_.shown()); }
+
     MapFeeds *feeds_;
     GuideSetting *guide_;
+    TurnCardSetting *card_;
+    CardChoice choice_;
     Control *control_ = nullptr;
     uint64_t log_seq_ = 0;
     std::string last_;
@@ -209,7 +273,7 @@ int serve(Config cfg)
         {"freeze_ms", 0, 600000},   {"freeze_min_fps", 1, 60},       {"alt_screen_port", 0, 65535},
         {"idle_ms", 1000, 600000},  {"blank_ms", 1000, 600000},
         {"alt_screen_uid", 0, 4294967294L}, {"gpu_copy", 0, 1},   {"hosted_vpp_scale", 0, 1},
-        {"always_packed", 0, 1}};
+        {"always_packed", 0, 1},     {"map_updates", 0, 1}};
     for (const Range &r : ranges)
         if (cfg.num(r.key) < r.lo || cfg.num(r.key) > r.hi) {
             log_error("%s must be from %ld to %ld", r.key, r.lo, r.hi);
@@ -275,6 +339,7 @@ int serve(Config cfg)
     fc.video.level_bits = 0;   /* rounded in the decoder's packing (video_producer.h) */
     fc.video.dirty_threshold = (unsigned)cfg.num("dirty_threshold");
     fc.video.settle_ms = (unsigned)cfg.num("dirty_settle_ms");
+    fc.video.map_updates = cfg.num("map_updates") == 1;
     fc.video.pan_blocks = cfg.num("pan_blocks") == 1 && vc.tex_height % 4 == 0;
     /* The layer's visibility follows the stream (set_stream); the renderer's
      * stall takes it down if the stream's connection outlives its frames. */
@@ -294,7 +359,9 @@ int serve(Config cfg)
     std::string err;
     VideoProducer producer(vc);
     MapFeeds feed(fc, cfg.num("cluster") == 1, cfg.num("hud") == 1, (unsigned)cfg.num("hud_fps"));
-    Server server(&feed, &guide);
+    TurnCardSetting card(cfg.str("turn_card"), cfg.str("turn_card_state_file"));
+    feed.set_turn_card(card.mode() != TurnCardSetting::Off, card.mode() == TurnCardSetting::Top);
+    Server server(&feed, &guide, &card);
     Control control(&server);
     server.set_control(&control);
     if (!control.listen(cfg.str("socket_path"), (unsigned)std::strtoul(cfg.str("socket_mode").c_str(), nullptr, 8),
@@ -302,37 +369,81 @@ int serve(Config cfg)
         log_error("%s", err.c_str());
         return 1;
     }
+    /* The navigation's guidance and manoeuvres (the loop starts it; after
+     * the signal mask: vsomeip's threads leave SIGINT and SIGTERM to
+     * sig_fd). */
+    GuidanceLink guidance;
+    guidance.set_hook_socket(cfg.str("guidance_socket"));
+    bool guided = false, guidance_tried = cfg.num("guidance") != 1;
+    if (guidance_tried)
+        log_info("guidance: off; the turn card shows the app's example only, and the map stays over BMW's route");
 
     std::vector<uint8_t> frame;
     StatusLog status_log;
-    int64_t last_status_write = 0;
+    int64_t last_status_write = -1;
+    int64_t last_status_report = -1;
     uint32_t errs_logged = 0;
     int64_t errs_logged_ms = -60000;
     const AltScreen alt((uint16_t)cfg.num("alt_screen_port"), (uint32_t)cfg.num("alt_screen_uid"));
     StreamLiveness liveness(vc.stall_ms);
     std::string last_detail;
+    std::string status;
+    std::string last_status_json;
+    std::string last_probe_txt;
+    bool active = true;
+    bool last_active = true;
+    bool last_live = false;
+    bool last_frozen = false;
+    bool last_stream_lost = false;
+    Picture last_picture = Picture::None;
     AltScreen::State alt_state = AltScreen::Unknown;
     int64_t alt_read_ms = 0;
+    bool map_aa = false;   /* the map is Android Auto's, as far as can be told */
+    std::vector<pollfd> p;
+    p.reserve(8);
     for (;;) {
-        std::vector<pollfd> p = {{sig_fd, POLLIN, 0}, {control.listen_fd(), POLLIN, 0}, {control.owner_fd(), POLLIN, 0},
-                                 {producer.ready_fd(), POLLIN, 0}};
-        feed.poll_fds(&p);   /* one per target's renderer connection */
-        /* A decoded frame wakes it (the producer's ready fd), and so does the
-         * renderer's socket, and a scaled frame to take or the next one due
-         * (the HUD's, or a hosted map's); four times a second otherwise, so
-         * the client retries its connection, a source that is down is
-         * retried and the status files stay current. */
+        if (!guidance_tried) {
+            guidance_tried = true;
+            guided = guidance.start(&err);
+            if (!guided)
+                log_warn("guidance: %s; the turn card shows the app's example only, and the map stays over BMW's route", err.c_str());
+        }
+        p.clear();
+        p.push_back(pollfd{sig_fd, POLLIN, 0});
+        p.push_back(pollfd{control.listen_fd(), POLLIN, 0});
+        p.push_back(pollfd{control.owner_fd(), POLLIN, 0});
+        p.push_back(pollfd{producer.ready_fd(), POLLIN, 0});
+        const size_t feed_fds_from = feed.poll_fds(&p);   /* each target's renderer socket and scale-worker wakeup fd */
+        if (guided)
+            p.push_back(pollfd{guidance.fd(), POLLIN, 0});   /* a new manoeuvre */
+        if (guided && guidance.hook_fd() >= 0)
+            p.push_back(pollfd{guidance.hook_fd(), POLLIN, 0});   /* the phone's own guidance */
+        /* A decoded frame wakes it (the producer's ready fd), and so do the
+         * renderer's socket and each scale worker's eventfd; otherwise poll
+         * every 250 ms while active or disconnected, and every 1000 ms while
+         * idle and connected. */
         const int64_t wake = feed.wake_in_ms(now_ms());
-        int n = poll(p.data(), p.size(), wake >= 0 && wake < 250 ? (int)wake : 250);
+        const int base_poll = (!active && feed.connected()) ? 1000 : 250;
+        int n = poll(p.data(), p.size(), wake >= 0 && wake < base_poll ? (int)wake : base_poll);
         if (n < 0 && errno != EINTR)
             break;
         if (p[0].revents & POLLIN)
             break;
-        if (control.owner_fd() >= 0 && (p[2].revents & (POLLIN | POLLHUP | POLLERR)))
+        bool control_ev = false;
+        if (control.owner_fd() >= 0 && (p[2].revents & (POLLIN | POLLHUP | POLLERR))) {
             control.on_owner_readable();
-        if (p[1].revents & POLLIN)
+            control_ev = true;
+        }
+        if (p[1].revents & POLLIN) {
             control.on_listen_readable();
+            control_ev = true;
+        }
+        Maneuver next;
+        if (guided && guidance.take(&next))   /* each pass: it also subscribes once due */
+            server.set_guided(next);
         const int64_t now = now_ms();
+        server.tick(now);
+        feed.set_bmw_route(guided && guidance.bmw_route());
         uint64_t id = 0;
         bool same = false;
         OutputPart part;
@@ -353,10 +464,27 @@ int serve(Config cfg)
             alt_read_ms = now;
         }
         const bool live = liveness.live(alt_state, producer.last_frame_ms(), now);
-        producer.set_live(live, now);
+        /* Whose map it is: the phone whose guidance the navigation shows
+         * (guidingProvider: 1 CarPlay, 2 Android Auto); while none or not
+         * known, Android Auto's while its stream is the 1280x720 that
+         * aapd_conf.js plans and CarPlay's alternate screen is not
+         * connected, CarPlay's otherwise. Without a saved choice the card
+         * follows it (turn_card_setting.h). */
+        const int provider = guided ? guidance.provider() : -1;
+        uint32_t seq_w = 0, seq_h = 0;
+        if (provider > 0)
+            map_aa = provider == 2;
+        else if (producer.sequence(&seq_w, &seq_h))
+            map_aa = alt_state != AltScreen::Connected && seq_w == 1280 && seq_h == 720;
+        if (card.set_android_auto(map_aa)) {
+            log_info("turn card: %s, the map %s's and no choice saved", card.name(), map_aa ? "Android Auto" : "CarPlay");
+            feed.set_turn_card(card.mode() != TurnCardSetting::Off, card.mode() == TurnCardSetting::Top);
+        }
+        const VideoProducer::StreamState st = producer.update_live(live, now);
         producer.set_pictures(feed.wants_frames());
-        feed.set_stream(live, producer.frozen(now), producer.picture(now));
-        feed.poll(now);
+        feed.set_stream(live, st.frozen, st.picture);
+        feed.set_picture_coming(producer.picture_pending());
+        const bool renderer_ev = feed.poll(now, p, feed_fds_from);
         if (feed.fps_cap() != fps_cap) {
             fps_cap = feed.fps_cap();
             const unsigned rate = picture_rate(vc.picture_fps, fps_cap, target_fps, picture_floor);
@@ -369,20 +497,40 @@ int serve(Config cfg)
                          feed.fps_cap_app().c_str(), target_fps ? std::min(fps_cap, target_fps) : fps_cap, pictures);
             else
                 log_info("render: the map back at %u updates a second, pictures as configured", target_fps);
-            producer.set_picture_fps(rate);
         }
+        producer.set_picture_fps(feed.unseen() ? kUnseenFps
+                                               : picture_rate(vc.picture_fps, fps_cap, target_fps, picture_floor));
         if (fc.vpp_scale)
             producer.set_part(feed.part());
         producer.retry_sources(now);
-        const FeedStatus fs = feed.status(producer.decode_status(), producer.stream_reason());
-        const std::string status = status_line(fs);
-        /* The frame rate changes the status every second; the log keeps
-         * to its state, reason and target, so the app's last lines are not
-         * all status. */
-        if (status_log.due(fs, now))
-            log_info("status %s", status.c_str());
-        server.report(status);
-        if (now - last_status_write > 1000) {
+        const bool stream_changed = live != last_live || st.frozen != last_frozen || st.picture != last_picture ||
+                                    st.stream_lost != last_stream_lost;
+        last_live = live;
+        last_frozen = st.frozen;
+        last_picture = st.picture;
+        last_stream_lost = st.stream_lost;
+        const bool status_write_due = last_status_write < 0 || now - last_status_write >= 1000;
+        const bool status_due = last_status_report < 0 || now - last_status_report >= 500 ||
+                                control_ev || renderer_ev || stream_changed || status_write_due;
+        if (status_due) {
+            const FeedStatus fs = feed.status(producer.decode_status(), producer.stream_reason());
+            active = live || control.owner_fd() >= 0 || fs.state != "idle" ||
+                     (fs.hud_state != "off" && fs.hud_state != "idle");
+            status = status_line(fs, card.name(),
+                                 turn_card_blocked(guided && !guidance.on_hook() && card.mode() != TurnCardSetting::Off &&
+                                                       feed.card_has_map(),
+                                                   guidance.guiding(), guidance.nav_view()));
+            /* The frame rate changes the status every second; the log keeps
+             * to its state, reason and target, so the app's last lines are not
+             * all status. */
+            if (status_log.due(fs, now))
+                log_info("status %s", status.c_str());
+            server.report(status);
+            last_status_report = now;
+        } else {
+            server.report_logs();
+        }
+        if (status_write_due) {
             FrameTally::Minute m;
             StreamHealth::Minute sm;
             Backlog::Minute bm;
@@ -406,6 +554,7 @@ int serve(Config cfg)
             const std::string detail = producer.stream_detail();
             if (producer.stream_lost() && detail != last_detail)
                 log_warn("waze: stream lost: %s", detail.c_str());
+            const bool detail_changed = detail != last_detail;
             last_detail = detail;
             /* New decode errors, at most once a minute. */
             std::string last_err;
@@ -415,13 +564,26 @@ int serve(Config cfg)
                 errs_logged = errs;
                 errs_logged_ms = now;
             }
-            write_sibling_file(cfg.str("fifo_path"), "status.json", status);
+            const bool status_changed = status != last_status_json;
+            if (status_changed) {
+                write_sibling_file(cfg.str("fifo_path"), "status.json", status);
+                last_status_json = status;
+            }
             /* The framing probe and the renderer's own status (targets, the
-             * map layer's writes, the upload cap), for the diagnostics. */
-            write_sibling_file(cfg.str("fifo_path"), "probe.txt",
-                               producer.probe_report() + "stream: " + (detail.empty() ? "whole" : detail) + "\n" +
-                                   feed.report());
-            feed.request_report();
+             * map layer's writes, the upload cap), for the diagnostics. When
+             * completely idle, skip the 1 s probe rebuild/rewrite and report
+             * request once the idle snapshot is written. */
+            if (active || last_active || status_changed || detail_changed || last_probe_txt.empty()) {
+                const std::string probe_txt =
+                    producer.probe_report() + "stream: " + (detail.empty() ? "whole" : detail) + "\n" + feed.report();
+                if (probe_txt != last_probe_txt) {
+                    write_sibling_file(cfg.str("fifo_path"), "probe.txt", probe_txt);
+                    last_probe_txt = probe_txt;
+                }
+                if (active || last_probe_txt.empty())
+                    feed.request_report();
+            }
+            last_active = active;
             last_status_write = now;
         }
     }
@@ -484,54 +646,6 @@ int bench_pack(const Config &cfg, const char *path)
 
 }  // namespace
 
-/* The keys beyond the shared Config's own that this tool reads. Registered
- * before any conf is loaded, so Config accepts them. */
-void define_keys(Config *cfg)
-{
-    cfg->define("fifo_path", "/run/waze-on-cluster/alt.h264");
-    cfg->define("carplay_group", "video");
-    cfg->define("udp_port", "20557");
-    cfg->define("avb_stream", "media_transport.avb_streaming.15");
-    cfg->define("drm_device", "/dev/dri/renderD128");
-    cfg->define("tex_size", "1088x480");
-    cfg->define("src_crop", "");
-    cfg->define("map_rect", "");
-    cfg->define("dirty_threshold", "8");
-    cfg->define("dirty_settle_ms", "1000");
-    cfg->define("stall_ms", "6000");
-    cfg->define("idle_ms", "60000");
-    cfg->define("freeze_ms", "10000");
-    cfg->define("freeze_min_fps", "3");
-    cfg->define("blank_ms", "10000");
-    cfg->define("alt_screen_port", "6031");
-    cfg->define("alt_screen_uid", "13002");
-    cfg->define("target_fps", "30");
-    cfg->define("picture_fps", "0");
-    cfg->define("pan_blocks", "1");
-    cfg->define("tex_level_bits", "2");
-    cfg->define("gpu_copy", "1");
-    cfg->define("hosted_vpp_scale", "0");
-    cfg->define("always_packed", "0");
-    cfg->define("hide_bmw_guidance", "1");
-    cfg->define("state_file", "/var/opt/waze-on-cluster/state/waze-on-cluster.state.conf");
-    cfg->define("map_state_file", "/var/opt/waze-on-cluster/map.state.conf");
-    cfg->define("features_file", "/var/opt/waze-on-cluster/features.conf");
-    cfg->define("cluster", "1");
-    cfg->define("hud", "0");
-    cfg->define("hud_fps", "10");
-    cfg->define("hud_width_pct", "0");
-    cfg->define("hud_offset_x", "0");
-    cfg->define("hud_offset_y", "0");
-    cfg->define("hud_crop_bottom_pct", "0");
-    cfg->define("hud_keep_shown", "0");
-    cfg->define("hud_scale_down", "1");
-    cfg->define("hud_round_corners", "1");
-    cfg->define("hud_black_background", "1");
-    cfg->define("render_socket", "/dev/shm/cluster-render/render.sock");
-    cfg->define("log_file", "/var/opt/waze-on-cluster/log/waze-on-cluster.log");
-    cfg->define("log_file_kb", "512");
-}
-
 int main(int argc, char **argv)
 {
     cld::log_name = "waze-on-cluster";
@@ -554,8 +668,11 @@ int main(int argc, char **argv)
     signal(SIGPIPE, SIG_IGN);
 
     if (i == argc) {
-        /* Before any source, decoder or renderer connection. */
-        const std::string why = head_unit_refused();
+        /* Before any source, decoder or renderer connection. The map needs
+         * the iDrive 7 renderer, which links libvsomeip3. */
+        std::string why = head_unit_refused();
+        if (why.empty())
+            why = head_unit_vsomeip3_refused();
         return why.empty() ? serve(cfg) : serve_refused(cfg, why);
     }
     if (i + 2 == argc && !std::strcmp(argv[i], "bench-pack"))

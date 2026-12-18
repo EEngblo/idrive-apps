@@ -22,6 +22,11 @@
  *                   (idle's reason: why a live stream shows no map; hide_bmw_guidance 0|1,
  *                    absent from a tool before the switch; guide_disabled 1: the cluster
  *                    renderer keeps BMW's turn box shown whatever the switch)
+ *                   (bmw_route 1: only while BMW's own route guides and the map is off
+ *                    on the cluster and the HUD for it)
+ *                   (turn_card_blocked "off"|"assisted_driving_view": only while the
+ *                    turn card is on, its map shows on the cluster, the navigation guides and the cluster's
+ *                    Central display area setting keeps its manoeuvres away)
  *                   {"ev":"log"}, {"ev":"slots"}   ignored here
  *
  *   Patch daemon socket (PATCH_PATH; root helper, group tm_oap_app)
@@ -36,7 +41,9 @@
  *                        "busy"|"error","panel":"high"|"mid"|null,"mode","res","safe",
  *                        "carplay","reason","pending","conflict","recovered","busy","restart","aa","wifi"}
  *                       res "WxH" and safe "WxH+X+Y": the advertised size and
- *                       its safe area (a daemon before the safe area omits safe)
+ *                       its safe area, safe null while it is the default the
+ *                       daemon plans for that build (a daemon before the safe
+ *                       area omits safe)
  *                       carplay "deferred": the patch is written but takes effect
  *                       only at the next head-unit start (a restart is needed)
  *                       pending "apply" | "revert": which change waits for it
@@ -45,6 +52,8 @@
  *                        many failed head-unit starts); also in aa
  *                       aa: Android Auto's patch, {"state":"original"|"patched"|
  *                        "unknown"|"absent"|"busy"|"error","reason","conflict",
+ *                        "recovered","recoveredWhy" ("crash": removed after the
+ *                        patched aapd crashed; else after failed head-unit starts),
  *                        "pending","aapd","dpi","diskCard","runDpi","runCard","density",
  *                        "card","densities":[min,max,step],"changeAt","error"}
  *                        (dpi and diskCard on disk; runDpi and runCard what runs
@@ -72,7 +81,7 @@
  * whenever the CarPlay stream flows, and takes it down when the stream stops,
  * whether or not this app is open; its status says which. CarPlay's Patch button applies
  * the one patch configuration (high panel, the resolution SIZE the render
- * displays with its guidance safe area SAFE, the stock media-bus sink), and
+ * displays with the daemon's default safe area, the stock media-bus sink), and
  * Remove patch reverts it, which is what turns the map off. Installing the tool
  * writes the same patch, which takes effect at the next head-unit start. The
  * patch daemon is a new root service that may not be running until then, so
@@ -94,14 +103,15 @@ const BOOT_ID_PATH = '/proc/sys/kernel/random/boot_id';
 const RETRY_MS = 1000;
 /* One Zoom in or Zoom out press, in dpi: the densities' own step. */
 const ZOOM_STEP = 10;
+/* The turn card over the map: where the render draws it, in the order the
+ * app's button steps through, and how long the example stays. */
+const TURN_CARD_MODES = ['off', 'bottom', 'top'];
+const TURN_CARD_EXAMPLE_MS = 10000;
 /* Why a restart failed, by patchd's code (English keys of src/i18n.js). */
 const RESTART_FAILED = { refused: 'not accepted', stayed: 'the head unit stayed on', error: 'command failed' };
 
 /* The native central-map slot's size, which the patch advertises to the phone. */
 const SIZE = '1088x480';
-/* The safe area CarPlay's Patch button writes: where the phone keeps its guidance UI,
- * inside the part of the map the gauges leave visible. */
-const SAFE = '504x368+286+72';
 /* The HUD map's size: HUD_STEP_PCT steps from HUD_MIN_PCT to HUD_MAX_PCT (85 %, the widest the HUD shows
  * whole), HUD_SIZE_STEPS of them. Standard (0) counts as HUD_STANDARD_PCT, about what the fitted box is. */
 const HUD_MIN_PCT = 30, HUD_MAX_PCT = 85, HUD_STEP_PCT = 5, HUD_STANDARD_PCT = 57;
@@ -112,6 +122,8 @@ const SHOWN_ON = ['cluster', 'hud', 'both', 'off'];
  * HUD and reports the offset as far as it went. An asked size or place shows until the render's status has it,
  * HUD_ASKED_MS has passed, the render reconnects or patchd fails to save the size; then the render's own. */
 const HUD_MOVE_PX = 10, HUD_MOVE_MAX = 400, HUD_ASKED_MS = 300;
+/* how long a load waits for the render to show the stored settings */
+const STORED_MS = 1000;
 const MOVES = { left: [-1, 0], right: [1, 0], up: [0, -1], down: [0, 1] };
 
 /* One newline-delimited-JSON stream socket, reconnecting while open.
@@ -131,6 +143,7 @@ class LineSocket extends EventEmitter {
         this._socket = null;
         this._buf = '';
         this._retryTimer = null;
+        this._waiters = [];
     }
 
     open() {
@@ -150,6 +163,7 @@ class LineSocket extends EventEmitter {
             this._socket = null;
         }
         this.link = 'down';
+        this._failWaiters();
     }
 
     connected() {
@@ -160,6 +174,35 @@ class LineSocket extends EventEmitter {
         if (this._socket && this.link === 'up') {
             this._socket.write(JSON.stringify(obj) + '\n');
         }
+    }
+
+    /* One request over this open connection: resolves to the first message
+     * done(msg) accepts, or null on timeout or close. */
+    request(obj, done, ms) {
+        if (!this.connected()) {
+            return Promise.resolve(null);
+        }
+        return new Promise((resolve) => {
+            const w = { done, resolve, timer: null };
+            w.timer = setTimeout(() => {
+                const i = this._waiters.indexOf(w);
+                if (i >= 0) {
+                    this._waiters.splice(i, 1);
+                    resolve(null);
+                }
+            }, ms);
+            this._waiters.push(w);
+            this.send(obj);
+        });
+    }
+
+    _failWaiters() {
+        const list = this._waiters;
+        this._waiters = [];
+        list.forEach((w) => {
+            clearTimeout(w.timer);
+            w.resolve(null);
+        });
     }
 
     _connect() {
@@ -201,6 +244,7 @@ class LineSocket extends EventEmitter {
                 this._log.info(`${this.path}: connection closed`);
                 this.link = 'refused';
             }
+            this._failWaiters();
             this.emit('close');
             this._retryTimer = setTimeout(() => {
                 this._retryTimer = null;
@@ -225,6 +269,14 @@ class LineSocket extends EventEmitter {
                 this._log.warn(`bad line from ${this.path}: ${line.slice(0, 80)}`);
             }
             if (msg) {
+                for (let i = 0; i < this._waiters.length; i += 1) {
+                    if (this._waiters[i].done(msg)) {
+                        const w = this._waiters.splice(i, 1)[0];
+                        clearTimeout(w.timer);
+                        w.resolve(msg);
+                        break;
+                    }
+                }
                 this._onMessage(msg, line);
             }
         }
@@ -245,13 +297,48 @@ function headUnitRefused(conflict) {
     return /^not supported on this car \(head unit:/.test(conflict || '');
 }
 
+/* A conflict no Patch can get past: a head unit that refuses our parts or
+ * has no Android Auto, a cluster coding the patch is not made for (or one
+ * that streams the map itself, built in), a build whose edit sites the
+ * patcher cannot find or verify. It is shown whatever the section's state,
+ * and Patch is not offered. */
+function unsupported(conflict) {
+    return headUnitRefused(conflict) || /^(no Android Auto|not supported on this cluster|built in on this cluster|not patchable)/.test(conflict || '') ||
+        /no cluster display is coded/.test(conflict || '');
+}
+
+/* A conflict of the patch in memory that Patch plans again past (patchd
+ * aaRetryable): a plan the patcher no longer reads as patched, or one the
+ * library refused for the running process. */
+function retryable(conflict) {
+    return /^(not applied in memory|in-memory plan unusable)/.test(conflict || '');
+}
+
 /* A patch state the conflict keeps from being applied, in the words both
- * sections use. */
-function conflictText(conflict) {
-    return /^not supported|^not patchable|^no Android Auto/.test(conflict) ? t('Not supported on this car')
+ * sections use; product names the section ('CarPlay', 'Android Auto').
+ * patchd's reason itself goes to its log, never on screen. */
+function conflictText(conflict, product) {
+    return headUnitRefused(conflict) || /^no Android Auto/.test(conflict) ? t('Not supported on this head unit')
+        : /no cluster display is coded/.test(conflict) ? t('Not supported — no cluster display')
+        : /^not supported on this cluster/.test(conflict) ? t('Not supported — this cluster')
+        : /^built in on this cluster/.test(conflict) ? t('Built in')
+        : /^not patchable/.test(conflict) ? (product === 'CarPlay' ? t('Not supported — this CarPlay version') : t('Not supported — this Android Auto version'))
         : /unreadable/.test(conflict) ? t('Unavailable')
-        : /^untested/.test(conflict) ? t('Untested version')
+        : retryable(conflict) ? t('Failed — press Patch to try again')
         : t('Changed by another tool');
+}
+
+/* A change that failed: the conflict that refused it in the words both
+ * sections use, else that it failed, and Patch where the section offers it. */
+function failedText(st, product, canPatch) {
+    const why = st.error || st.reason;
+    if (st.conflict && why && why.indexOf(st.conflict) >= 0) {
+        return conflictText(st.conflict, product);
+    }
+    if (why && /^(not supported|not patchable|built in)/.test(why)) {
+        return conflictText(why, product);
+    }
+    return canPatch ? t('Failed — press Patch to try again') : t('Failed');
 }
 
 /* Where a render status shows the map: 'cluster', 'hud', 'both', 'off'
@@ -263,6 +350,27 @@ function shownOnOf(rs) {
     }
     const cluster = rs.cluster === 1, hud = rs.hud === 1;
     return cluster && hud ? 'both' : cluster ? 'cluster' : hud ? 'hud' : 'off';
+}
+
+/* The render's commands for map settings as patchd keeps them: a display
+ * turned on first, so a switch from one display to the other never passes
+ * through neither, then the HUD's size, place and whether it stays shown
+ * over BMW's pop-ups (from a patchd that has it). */
+function renderCommands(s) {
+    const on = (v) => (v ? '1' : '0');
+    const shows = ['cluster', 'hud'].sort((a, b) => s[b] - s[a]);
+    const hud = { cmd: 'hud', hud_width_pct: String(s.hud_width_pct), hud_x: String(s.hud_offset_x), hud_y: String(s.hud_offset_y) };
+    if (s.hud_keep_shown === 0 || s.hud_keep_shown === 1) {
+        hud.hud_keep_shown = on(s.hud_keep_shown);
+    }
+    return shows.map((d) => ({ cmd: d, on: on(s[d]) })).concat([hud]);
+}
+
+/* Whether the render's status shows map settings as patchd keeps them. */
+function renderShows(rs, s) {
+    return rs.cluster === s.cluster && rs.hud === s.hud && rs.hud_width_pct === s.hud_width_pct &&
+        rs.hud_x === s.hud_offset_x && rs.hud_y === s.hud_offset_y &&
+        (!(s.hud_keep_shown === 0 || s.hud_keep_shown === 1) || rs.hud_keep_shown === undefined || rs.hud_keep_shown === s.hud_keep_shown);
 }
 
 /* After a zoom or turn-card value that waits for the next head-unit start. */
@@ -287,6 +395,16 @@ class WazeClusterControl extends EventEmitter {
         this._forget();
         this.captureState = { state: 'unavailable' };
         this.renderStatus = null;   /* the render tool's last status while connected */
+        /* what a map setting written now is for ({profile, own}), null while
+         * none may be written; {} names none (a page without driver profiles) */
+        this._writeTarget = () => ({});
+        this._confirmWrite = () => Promise.resolve(true);
+        this._loading = () => false;    /* the page loads the driver profile's settings: none shown */
+        this._writeChain = Promise.resolve();
+        this._stored = null;        /* map settings to show once the render has said what it shows */
+        this._storedWaits = [];     /* showStored's, until the render shows them */
+        this._isOpen = false;
+        this.writes = 0;            /* map settings written to patchd */
 
         this.render = new LineSocket({
             path: o.renderPath || RENDER_PATH,
@@ -314,8 +432,104 @@ class WazeClusterControl extends EventEmitter {
         this.patch.on('close', () => { this._forget(); this._restartRequested = false; this.emit('change'); });
     }
 
+    /* target() -> {profile, own} for the driver profile's settings a map
+     * setting is written for, {} for none named, or null while none may be
+     * (greyed); confirm(w) -> Promise<bool>: w still holds, checked right
+     * before the write is sent. */
+    setWriteTarget(target, confirm, loading) {
+        this._writeTarget = target;
+        this._confirmWrite = confirm || (() => Promise.resolve(true));
+        this._loading = loading || (() => false);
+    }
+
+    /* Map settings as [render command, patchd command] pairs, sent in the
+     * order asked once confirm holds for their target; otherwise none is
+     * sent and what was asked goes. */
+    _write(pairs) {
+        const w = this._writeTarget();
+        if (!w) {
+            return;
+        }
+        this._writeChain = this._writeChain.then(() => this._confirmWrite(w)).then((ok) => {
+            if (!ok || !this.render.connected() || !this.connectedPatch()) {
+                this._dropAsked();
+                this.emit('change');
+                return;
+            }
+            pairs.forEach(([r, msg]) => {
+                this.render.send(r);
+                this.writes++;
+                this._inFlight++;
+                this.patch.send('profile' in w ? Object.assign({}, msg, { profile: w.profile, own: w.own }) : msg);
+            });
+        }).catch((e) => this._log.warn(`map setting not written: ${e && e.message}`));
+    }
+
+    _dropAsked() {
+        this._askedShownOn = null;
+        this._clearAskedHud();
+        clearTimeout(this._askedPosTimer);
+        this._askedPos = null;
+    }
+
+    /* The render to the map settings stored for the driver profile in
+     * effect, once it has said what it shows, unless it shows them. With
+     * moved (patchd put other settings in effect, or refused a write), what
+     * was asked and not yet shown gives way to them; without, a change asked
+     * meanwhile keeps the render as it is. Resolves once the render shows
+     * them, a change asked meanwhile keeps it, the page closes, or STORED_MS
+     * has passed. */
+    showStored(settings, moved) {
+        this._stored = { settings, moved: !!moved || !!(this._stored && this._stored.moved) };
+        const shown = new Promise((resolve) => {
+            const w = { settings, resolve, timer: setTimeout(() => this._storedShown(w), STORED_MS) };
+            this._storedWaits.push(w);
+        });
+        this._applyStored();
+        this._storedShown();
+        return shown;
+    }
+
+    /* The waits for stored settings the render shows now (w: that one, all: every one) end. */
+    _storedShown(w, all) {
+        const rs = this.renderStatus;
+        this._storedWaits = this._storedWaits.filter((x) => {
+            if (x === w || all || (rs && renderShows(rs, x.settings))) {
+                clearTimeout(x.timer);
+                x.resolve();
+                return false;
+            }
+            return true;
+        });
+    }
+
+    isOpen() {
+        return this._isOpen;
+    }
+
+    _applyStored() {
+        const st = this._stored, rs = this.renderStatus;
+        if (!st || !rs || !this.render.connected() || shownOnOf(rs) === null) {
+            return;
+        }
+        this._stored = null;
+        const s = st.settings;
+        const asked = !!this._askedShownOn || this._askedHud != null || !!this._askedPos;
+        if (asked && !st.moved) {
+            this._storedShown(null, true);
+            return;
+        }
+        if (renderShows(rs, s)) {
+            return;
+        }
+        this._dropAsked();
+        renderCommands(s).forEach((m) => this.render.send(m));
+        this.emit('change');
+    }
+
     /* Open both sockets, each reconnecting while open. */
     open() {
+        this._isOpen = true;
         this.render.open();
         this.patch.open();
     }
@@ -323,7 +537,12 @@ class WazeClusterControl extends EventEmitter {
     /* Close both; the tools keep running. */
     close() {
         clearTimeout(this._askedPosTimer);
+        clearTimeout(this._turnCardExample);
+        this._turnCardExample = null;
         this._askedPos = null;
+        this._stored = null;
+        this._isOpen = false;
+        this._storedShown(null, true);
         this._clearAskedHud();
         this.render.close();
         this.patch.close();
@@ -369,6 +588,9 @@ class WazeClusterControl extends EventEmitter {
     /* 'cluster', 'hud', 'both' or 'off': as just asked for until the render
      * reports it, else as the render last said; null while it has not. */
     shownOn() {
+        if (this._loading()) {
+            return null;
+        }
         return this._askedShownOn || (this.renderStatus && shownOnOf(this.renderStatus));
     }
 
@@ -387,12 +609,14 @@ class WazeClusterControl extends EventEmitter {
             return null;
         }
         const on = this.shownOn();
-        return on === 'both' || on === display;
+        return on === null ? null : on === 'both' || on === display;
     }
 
-    /* A choice goes to the render and is saved by patchd: both connected. */
+    /* A choice goes to the render and is saved by patchd, for the driver
+     * profile's settings in effect: both connected, the profile settled. */
     canChooseShownOn() {
-        return this.render.connected() && this.connectedPatch() && this.clusterOn() !== null && this.hudOn() !== null;
+        return this.render.connected() && this.connectedPatch() && this.clusterOn() !== null && this.hudOn() !== null &&
+            !!this._writeTarget();
     }
 
     /* Shows the map on the cluster, the HUD, both or neither ('off': BMW's
@@ -406,10 +630,7 @@ class WazeClusterControl extends EventEmitter {
         const want = { cluster: choice === 'cluster' || choice === 'both', hud: choice === 'hud' || choice === 'both' };
         const changes = ['cluster', 'hud'].filter((d) => this._shows(d) !== want[d]).sort((a, b) => want[b] - want[a]);
         this._askedShownOn = choice;
-        changes.forEach((d) => {
-            this.render.send({ cmd: d, on: want[d] ? '1' : '0' });
-            this.patch.send({ cmd: d, on: want[d] ? 1 : 0 });
-        });
+        this._write(changes.map((d) => [{ cmd: d, on: want[d] ? '1' : '0' }, { cmd: d, on: want[d] ? 1 : 0 }]));
         this.emit('change');
     }
 
@@ -430,6 +651,9 @@ class WazeClusterControl extends EventEmitter {
         }
         if (!on) {
             return t('Off');
+        }
+        if (this.renderStatus && this.renderStatus.bmw_route) {
+            return t('Hidden while BMW navigation guides');
         }
         if (this.hudDisabled()) {
             return t('Disabled after errors');
@@ -452,6 +676,9 @@ class WazeClusterControl extends EventEmitter {
 
     /* ---- the HUD map's size ---- */
     hudWidth() {
+        if (this._loading()) {
+            return null;
+        }
         if (this._askedHud != null) {
             return this._askedHud;
         }
@@ -493,8 +720,7 @@ class WazeClusterControl extends EventEmitter {
             this._askedHud = null;
             this.emit('change');
         }, HUD_ASKED_MS);
-        this.render.send({ cmd: 'hud', hud_width_pct: String(pct) });
-        this.patch.send({ cmd: 'hud-size', hud_width_pct: pct });
+        this._write([[{ cmd: 'hud', hud_width_pct: String(pct) }, { cmd: 'hud-size', hud_width_pct: pct }]]);
         this.emit('change');
     }
 
@@ -505,6 +731,9 @@ class WazeClusterControl extends EventEmitter {
 
     /* ---- where the HUD map is: moved from its centre, in HUD pixels ---- */
     hudOffset() {
+        if (this._loading()) {
+            return null;
+        }
         if (this._askedPos) {
             return this._askedPos;
         }
@@ -537,14 +766,16 @@ class WazeClusterControl extends EventEmitter {
             this._askedPos = null;
             this.emit('change');
         }, HUD_ASKED_MS);
-        this.render.send({ cmd: 'hud', hud_x: String(x), hud_y: String(y) });
-        this.patch.send({ cmd: 'hud-pos', hud_x: x, hud_y: y });
+        this._write([[{ cmd: 'hud', hud_x: String(x), hud_y: String(y) }, { cmd: 'hud-pos', hud_x: x, hud_y: y }]]);
         this.emit('change');
     }
     /* ---- the HUD map over BMW's pop-ups ---- */
     /* True while the HUD map stays shown over them, false while it gives way;
      * null while the render has not said. */
     hudKeepShown() {
+        if (this._loading()) {
+            return null;
+        }
         const v = this.renderStatus && this.renderStatus.hud_keep_shown;
         return v === 0 || v === 1 ? v === 1 : null;
     }
@@ -556,8 +787,7 @@ class WazeClusterControl extends EventEmitter {
     toggleHudKeep() {
         if (this.canKeepHud()) {
             const keep = !this.hudKeepShown();
-            this.render.send({ cmd: 'hud', hud_keep_shown: keep ? '1' : '0' });
-            this.patch.send({ cmd: 'hud-keep-shown', on: keep ? 1 : 0 });
+            this._write([[{ cmd: 'hud', hud_keep_shown: keep ? '1' : '0' }, { cmd: 'hud-keep-shown', on: keep ? 1 : 0 }]]);
         }
     }
 
@@ -579,7 +809,7 @@ class WazeClusterControl extends EventEmitter {
      * unknown or failed state, or an outdated patch, with nothing pending. */
     canEnable() {
         const ps = this._idleStatus();
-        return !!ps && !headUnitRefused(ps.conflict) &&
+        return !!ps && !unsupported(ps.conflict) &&
             (['original', 'unknown', 'error'].includes(ps.state) || (ps.state === 'patched' && this._outdated(ps)));
     }
 
@@ -622,8 +852,8 @@ class WazeClusterControl extends EventEmitter {
             return t('Connecting…');
         }
         const pending = this.pending(), ps = this.patchStatus;
-        if (pending === 'apply' && ps && headUnitRefused(ps.conflict)) {
-            return conflictText(ps.conflict);
+        if (pending === 'apply' && ps && unsupported(ps.conflict)) {
+            return conflictText(ps.conflict, 'CarPlay');
         }
         if (pending) {
             return pending === 'revert' ? t('Removed after restart') : t('Patched after restart');
@@ -635,24 +865,26 @@ class WazeClusterControl extends EventEmitter {
             return this._lastPatchCmd === 'revert' ? t('Removing patch…') : t('Patching…');
         }
         if (ps.state === 'error') {
-            return t('Failed');
+            return unsupported(ps.conflict) ? conflictText(ps.conflict, 'CarPlay') : failedText(ps, 'CarPlay', this.canEnable());
         }
-        if (ps.recovered && ps.state !== 'patched' && !headUnitRefused(ps.conflict)) {
+        if (ps.recovered && ps.state !== 'patched' && !unsupported(ps.conflict)) {
             return t('Removed — head unit kept restarting');
         }
-        if (ps.conflict && (ps.state !== 'patched' || headUnitRefused(ps.conflict))) {
-            return conflictText(ps.conflict);
+        if (ps.conflict && (ps.state !== 'patched' || unsupported(ps.conflict))) {
+            return conflictText(ps.conflict, 'CarPlay');
         }
         if (ps.state === 'patched') {
             return this._outdated(ps) ? t('Update needed') : t('Patched');
         }
-        return ps.state === 'original' ? t('Not patched') : t('Partly patched');
+        /* Not applied: turned off with Remove patch, or not yet (an install
+         * that could not plan it, a car software update since). */
+        return ps.state === 'original' ? (ps.removed === 'user' ? t('Removed') : t('Not patched')) : t('Partly patched');
     }
 
-    /* The cluster map row: the shared render's map, while CarPlay's or
-     * Android Auto's patch is in effect: on disk with nothing pending, as
-     * the last status outside a change said (a running or failed change
-     * keeps it). */
+    /* The cluster map row: the shared render's map, while CarPlay's patch
+     * is in effect (on disk with nothing pending) or the running aapd runs
+     * Android Auto's, as the last status outside a change said (a running
+     * or failed change keeps it). */
     mapText() {
         return t('Cluster map: {0}', this._mapState());
     }
@@ -665,6 +897,9 @@ class WazeClusterControl extends EventEmitter {
             return t('Unavailable');
         }
         const rs = this.renderStatus;
+        if (rs && rs.bmw_route) {
+            return t('Hidden while BMW navigation guides');
+        }
         switch (rs && rs.state) {
         case 'starting':
             return t('Starting…');
@@ -682,11 +917,68 @@ class WazeClusterControl extends EventEmitter {
     }
 
     /* A patch other than the one CarPlay's Patch button writes: another capture sink,
-     * panel, size or safe area, from an older app, or the cluster map URL without
-     * the arrival-time card. */
+     * panel or size, a safe area other than the daemon's default (which it reports as
+     * none), or the URLs the phone is asked for in a form an earlier release wrote. */
     _outdated(ps) {
         return !!((ps.mode && ps.mode !== 'avb') || (ps.panel && ps.panel !== 'high') ||
-            (ps.res && ps.res !== SIZE) || (ps.safe && ps.safe !== SAFE) || ps.mapurl === 'no-eta');
+            (ps.res && ps.res !== SIZE) || ps.safe || ps.mapurl === 'outdated');
+    }
+
+    /* ---- the turn card over the map ---- */
+    /* Where the render draws the turn card, as it last said: 'off',
+     * 'bottom' or 'top'; null while it has not (not connected, or a tool
+     * without the card). */
+    turnCard() {
+        const v = this.renderStatus && this.renderStatus.turn_card;
+        return TURN_CARD_MODES.indexOf(v) >= 0 ? v : null;
+    }
+
+    turnCardText() {
+        const names = { off: t('Off'), bottom: t('Below the arrow'), top: t('At the top') };
+        const mode = this.turnCard();
+        return t('Turn card: {0}', mode === null ? '\u2014' : names[mode]);
+    }
+
+    /* The line under the turn card's rows: the setting to change while one
+     * keeps the card's manoeuvres away (the tool's turn_card_blocked, "off"
+     * or "assisted_driving_view"); '' otherwise, and with a tool that does
+     * not report it. */
+    turnCardHint() {
+        const v = this.renderStatus && this.renderStatus.turn_card_blocked;
+        return v === 'off' || v === 'assisted_driving_view'
+            ? t('Instrument cluster › Central display area: Map view or Route preview') : '';
+    }
+
+    /* The card follows the map on the cluster. */
+    canSetTurnCard() {
+        return this.turnCard() !== null && this.clusterOn() !== false;
+    }
+
+    /* The next of off, below the arrow, at the top; the render's next
+     * status shows it. */
+    nextTurnCard() {
+        if (this.canSetTurnCard()) {
+            const next = TURN_CARD_MODES[(TURN_CARD_MODES.indexOf(this.turnCard()) + 1) % TURN_CARD_MODES.length];
+            this.render.send({ cmd: 'turn_card', mode: next });
+        }
+    }
+
+    canShowTurnCardExample() {
+        return this.canSetTurnCard() && this.turnCard() !== 'off';
+    }
+
+    /* An example manoeuvre on the card for TURN_CARD_EXAMPLE_MS, to see
+     * where it lands on the cluster. */
+    showTurnCardExample() {
+        if (!this.canShowTurnCardExample()) {
+            return;
+        }
+        this.render.send({ cmd: 'maneuver', kind: 'left', distance: '200 m', road: t('Example street') });
+        clearTimeout(this._turnCardExample);
+        this._turnCardExample = setTimeout(() => {
+            this._turnCardExample = null;
+            this.render.send({ cmd: 'maneuver', kind: 'none' });
+        }, TURN_CARD_EXAMPLE_MS);
     }
 
     /* ---- BMW's turn box ---- */
@@ -725,22 +1017,35 @@ class WazeClusterControl extends EventEmitter {
         return !!aa && !this.busy() && !aa.pending;
     }
 
+    /* Nothing runs: a change may start, also while another one waits for
+     * the next head-unit start (patchd then plans or turns off again, and
+     * that start applies the last one). */
+    _aaFree() {
+        return !!this.aa() && !this.busy();
+    }
+
+    /* Android Auto's patch is planned for the next start: in effect with
+     * nothing waiting, or a Patch, Zoom or card change waiting. */
+    _aaArmed() {
+        const aa = this.aa();
+        return !!aa && (aa.pending ? aa.pending === 'apply' : aa.state === 'patched');
+    }
+
     /* A density or card change is refused until aa.changeAt. */
     _aaSpaced() {
         const aa = this.aa();
         return !!aa && aa.changeAt > Date.now();
     }
 
-    /* A conflict patchd refuses Patch, Zoom and the turn card for: any but
-     * an untested aapd build, which only Patch patches. */
     _aaBlocked() {
         const aa = this.aa();
-        return !!aa && !!aa.conflict && !/^untested/.test(aa.conflict);
+        return !!aa && !!aa.conflict;
     }
 
+    /* Patch: also over a Remove patch that waits for the next start. */
     canEnableAa() {
         const aa = this.aa();
-        return this._aaIdle() && !this._aaBlocked() && ['original', 'unknown', 'error'].includes(aa.state);
+        return this._aaFree() && (!this._aaBlocked() || retryable(aa.conflict)) && aa.pending !== 'apply' && ['original', 'unknown', 'error'].includes(aa.state);
     }
 
     canDisableAa() {
@@ -751,10 +1056,10 @@ class WazeClusterControl extends EventEmitter {
         return aa.removable !== undefined ? aa.removable : this._aaIdle() && ['patched', 'unknown', 'error'].includes(aa.state);
     }
 
-    /* Zoom out shows more map: a lower density, from the one on disk. */
+    /* Zoom out shows more map: a lower density, from the planned one. */
     canZoom(step) {
         const aa = this.aa();
-        if (!this._aaIdle() || this._aaSpaced() || this._aaBlocked() || aa.state !== 'patched' || !aa.densities || aa.dpi == null) {
+        if (!this._aaFree() || this._aaSpaced() || this._aaBlocked() || !this._aaArmed() || !aa.densities || aa.dpi == null) {
             return false;
         }
         const next = aa.dpi + step;
@@ -763,7 +1068,7 @@ class WazeClusterControl extends EventEmitter {
 
     canToggleCard() {
         const aa = this.aa();
-        return this._aaIdle() && !this._aaSpaced() && !this._aaBlocked() && aa.state === 'patched' && !!aa.diskCard;
+        return this._aaFree() && !this._aaSpaced() && !this._aaBlocked() && this._aaArmed() && !!aa.diskCard;
     }
 
     /* The density on disk, marked when the one aapd runs until the next
@@ -831,20 +1136,20 @@ class WazeClusterControl extends EventEmitter {
             return aa.reason === 'reverting' ? t('Removing patch…') : t('Patching…');
         }
         if (aa.state === 'error' || aa.error) {
-            return t('Failed');
+            return unsupported(aa.conflict) ? conflictText(aa.conflict, 'Android Auto') : failedText(aa, 'Android Auto', this.canEnableAa());
         }
-        if (aa.pending && !(aa.pending === 'apply' && headUnitRefused(aa.conflict))) {
+        if (aa.pending && !(aa.pending === 'apply' && unsupported(aa.conflict))) {
             return aa.pending === 'revert' ? t('Removed after restart') : t('Patched after restart');
         }
-        if (aa.recovered && aa.state !== 'patched' && !headUnitRefused(aa.conflict)) {
-            return t('Removed — head unit kept restarting');
+        if (aa.recovered && aa.state !== 'patched' && !unsupported(aa.conflict)) {
+            return aa.recoveredWhy === 'crash' ? t('Removed — Android Auto crashed') : t('Removed — head unit kept restarting');
         }
         /* A conflict patchd refuses changes for is named also while patched,
          * since it greys Zoom and the turn card. */
         if (aa.state === 'absent' || (aa.conflict && (aa.state !== 'patched' || this._aaBlocked()))) {
-            return conflictText(aa.conflict || 'no Android Auto');
+            return conflictText(aa.conflict || 'no Android Auto', 'Android Auto');
         }
-        return aa.state === 'patched' ? t('Patched') : aa.state === 'original' ? t('Not patched') : t('Partly patched');
+        return aa.state === 'patched' ? t('Patched') : aa.state === 'original' ? (aa.removed === 'user' ? t('Removed') : t('Not patched')) : t('Partly patched');
     }
 
     /* ---- CarPlay's Wi-Fi band ---- */
@@ -1001,15 +1306,26 @@ class WazeClusterControl extends EventEmitter {
         return msg;
     }
 
+    /* patchd's own_settings: whether any driver has own map settings. */
+    noteOwnSettings(msg) {
+        if (msg.own_settings === true || msg.own_settings === false) {
+            this.ownSettings = msg.own_settings;
+        }
+    }
+
     /* No status from patchd: no patch known in effect, no turn card asked for. */
     _forget() {
+        this.ownSettings = null;    /* unknown */
+        this._inFlight = 0;         /* map settings sent and not yet answered */
         this.patchStatus = null;     /* the patch daemon's last status while connected */
         this._inEffect = { carplay: false, androidAuto: false };
         this._cardAsked = null;      /* the turn card an aa-card change asked for, while it runs */
     }
 
     /* From a status outside a change (neither busy nor an error): which
-     * patch is in effect. */
+     * patch is in effect. While an Android Auto change waits for the next
+     * head-unit start, what the running aapd runs (runDpi: null for none);
+     * a patchd that does not say leaves it as it was. */
     _noteInEffect() {
         const ps = this.patchStatus;
         if (ps.state !== 'busy' && ps.state !== 'error' && ps.busy !== 'carplay') {
@@ -1017,7 +1333,8 @@ class WazeClusterControl extends EventEmitter {
         }
         const aa = ps.aa;
         if (aa && aa.state !== 'busy' && aa.state !== 'error') {
-            this._inEffect.androidAuto = aa.state === 'patched' && !aa.pending;
+            this._inEffect.androidAuto = !aa.pending ? aa.state === 'patched'
+                : aa.runDpi !== undefined ? aa.runDpi !== null : this._inEffect.androidAuto;
         }
     }
 
@@ -1042,6 +1359,8 @@ class WazeClusterControl extends EventEmitter {
             if (this._askedPos && msg.hud_x === this._askedPos[0] && msg.hud_y === this._askedPos[1]) {
                 this._askedPos = null;
             }
+            this._applyStored();
+            this._storedShown();
             this.emit('change');
         }
     }
@@ -1051,6 +1370,7 @@ class WazeClusterControl extends EventEmitter {
             this.captureState = msg.capture;
             this.emit('change');
         } else if (msg.ev === 'status') {
+            this.noteOwnSettings(msg);
             /* A map-only event (no aa) keeps the last Android Auto status. */
             const prev = this.patchStatus;
             const status = this._fromOlder(msg, prev);
@@ -1063,6 +1383,18 @@ class WazeClusterControl extends EventEmitter {
             if (!msg.ok) {
                 this._log.info(`patchd did not save the setting: ${msg.reason || 'refused'}`);
             }
+            this.noteOwnSettings(msg);
+            this._inFlight = Math.max(0, this._inFlight - 1);
+            /* the render ends on the settings patchd has stored: after the
+             * last write, or at once for one not saved */
+            const refused = !msg.ok && msg.refused === 'profile';
+            if (msg.settings && (refused || this._inFlight === 0)) {
+                this.showStored(msg.settings, !msg.ok);
+            }
+            if (refused) {
+                this.emit('refused');
+            }
+            this.emit('change');
         } else if (msg.ev === 'reboot-reply') {
             /* A refused or failed request clears the asked flag; the status
              * that follows says why. A taken one leaves it set until the unit
@@ -1084,5 +1416,5 @@ class WazeClusterControl extends EventEmitter {
 module.exports = {
     WazeClusterControl, LineSocket,
     RENDER_PATH, PATCH_PATH, PENDING_PATH, AA_PENDING_PATH, BOOT_ID_PATH,
-    SIZE, SAFE, ZOOM_STEP, RESTART_FAILED, SHOWN_ON, HUD_SIZE_STEPS
+    SIZE, ZOOM_STEP, RESTART_FAILED, SHOWN_ON, HUD_SIZE_STEPS, renderCommands
 };

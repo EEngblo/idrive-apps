@@ -8,13 +8,13 @@
  * threshold. The plan tests take carplay 22.28.3 (CARPLAY_BIN) and are
  * skipped without it. */
 const fs = require('fs');
-const os = require('os');
 const path = require('path');
+const tmp = require('./tmp.js');
 const cp = require('child_process');
 const assert = require('assert');
 
 const hu = require('./head_unit_env.js');
-const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'woc-inmem-'));
+const dir = tmp.dir();
 const T = path.join(dir, 'usr-bin-carplay');
 Object.assign(process.env, {
     WOC_STATE_DIR: path.join(dir, 'var'), WOC_PRELOAD_DIR: path.join(dir, 'run'), WOC_CARPLAY: T,
@@ -34,7 +34,7 @@ function test(name, fn, needsBin) { tests.push({ name, fn, needsBin }); }
 const P = inmem.paths('carplay');
 
 function plan(args) {
-    return new Promise((res, rej) => inmem.makePlan('carplay', ['--panel', 'high', '--coding', hu.CODING].concat(args || []), 60000, (e, r) => e ? rej(e) : res(r)));
+    return new Promise((res, rej) => inmem.makePlan('carplay', ['--panel', 'high'].concat(args || []), 60000, (e, r) => e ? rej(e) : res(r)));
 }
 
 test('a plan of the stock build: the record on trial, the overlay reads patched, the file untouched', async () => {
@@ -45,12 +45,13 @@ test('a plan of the stock build: the record on trial, the overlay reads patched,
     assert.strictEqual(rec.enabled, true);
     assert.strictEqual(rec.trial, true, 'a first patch is on trial');
     assert.strictEqual(inmem.kind('carplay'), 'unproven');
-    assert.deepStrictEqual(rec.edits, ['variant', 'selfstart', 'res-mm', 'res-px', 'res-safe1', 'res-safe2', 'mapurl-1', 'mapurl-2', 'showui-1', 'showui-2']);
+    assert.deepStrictEqual(rec.edits, ['variant', 'selfstart', 'res-mm', 'res-px', 'res-safe1', 'res-safe2', 'mapurl-1', 'mapurl-2', 'showui-1', 'showui-2', 'fps-1']);
     const text = fs.readFileSync(P.plan, 'utf8');
-    assert(/^wocplan 1\nbuild-id 5de62156575d737391ea42254e778a97dbbb51f8\n/.test(text) && /\nend 11\n$/.test(text));
+    assert(/^wocplan 1\nbuild-id 5de62156575d737391ea42254e778a97dbbb51f8\n/.test(text) && /\nend 12\n$/.test(text));
     assert(text.indexOf('edit variant 2ba4f0 ecf2f7ff bcf2f7ff\n') > 0, 'Edit 1 at its PATCH.md site');
+    assert(text.indexOf('edit fps-1 207a24 e8776bffff8b00 b81e0000006690\n') > 0, 'Edit 7 at its PATCH.md site');
     const o = cp.execFileSync(process.execPath, [path.join(__dirname, '..', 'carplay_patch.js'), 'overlay', '--target', T, '--plan', P.plan], { encoding: 'utf8' });
-    assert(/^variant:\s+PATCHED -> IC_HIGH/m.test(o) && /^selfstart:\s+SELF-START/m.test(o) && /^showui:\s+PATCHED/m.test(o) && /^overlay:\s+ok$/m.test(o), o);
+    assert(/^variant:\s+PATCHED -> IC_HIGH/m.test(o) && /^selfstart:\s+SELF-START/m.test(o) && /^showui:\s+PATCHED/m.test(o) && /^fps:\s+PATCHED/m.test(o) && /^overlay:\s+ok$/m.test(o), o);
 }, true);
 
 test('the plan of a patched file is refused; a changed file or plan is no longer described', async () => {
@@ -58,7 +59,7 @@ test('the plan of a patched file is refused; a changed file or plan is no longer
     const buf = fs.readFileSync(T);
     buf[0x2ba4f0] = 0xbc;
     fs.writeFileSync(T + '.patched', buf);
-    const r = cp.spawnSync(process.execPath, [path.join(__dirname, '..', 'carplay_patch.js'), 'plan', '--target', T + '.patched', '--panel', 'high', '--coding', hu.CODING, '--out', path.join(dir, 'x.plan')], { encoding: 'utf8' });
+    const r = cp.spawnSync(process.execPath, [path.join(__dirname, '..', 'carplay_patch.js'), 'plan', '--target', T + '.patched', '--panel', 'high', '--out', path.join(dir, 'x.plan')], { encoding: 'utf8' });
     assert.notStrictEqual(r.status, 0);
     assert(/pristine build/.test(r.stderr), r.stderr);
     const t = new Date(Date.now() - 5000);
@@ -72,15 +73,16 @@ test('the plan of a patched file is refused; a changed file or plan is no longer
     assert(inmem.current('carplay') && rec);
 }, true);
 
-test('a build outside the proven list is refused without --unproven, and unproven (not on trial) with it', async () => {
+test('a build no list names is planned as any other, on trial, with or without --unproven', async () => {
     const buf = fs.readFileSync(CARPLAY_BIN);
     const id = buf.indexOf(Buffer.from('5de62156575d737391ea42254e778a97dbbb51f8', 'hex'));
     buf[id] ^= 1;
     fs.writeFileSync(T, buf);
-    await assert.rejects(plan(), (e) => /not a proven build/.test(e.refused || ''));
-    const rec = await plan(['--unproven']);
-    assert.strictEqual(rec.trial, false);
-    assert.strictEqual(rec.proven, false);
+    let rec = await plan();
+    assert.deepStrictEqual([rec.enabled, rec.trial, rec.proven], [true, true, false]);
+    assert.strictEqual(inmem.kind('carplay'), 'unproven');
+    rec = await plan(['--unproven']);
+    assert.deepStrictEqual([rec.trial, rec.proven], [true, false]);
     fs.copyFileSync(CARPLAY_BIN, T);
     await plan();
 }, true);
@@ -107,11 +109,19 @@ test('arm: the plan, the result file and the env (the unit\'s preload first); ag
     assert.deepStrictEqual(a, { armed: true });
     const env = fs.readFileSync(P.env, 'utf8');
     assert.strictEqual(env, 'LD_PRELOAD=/usr/lib/libschedconfig.so.1 ' + process.env.WOC_PRELOAD_LIB + '\nWOC_PATCH_PLAN=' + P.runPlan + '\nWOC_PATCH_RESULT=' + P.result +
-        '\nWOC_PATCH_ID=' + inmem.patchId(inmem.readRecord('carplay')) + '\n');
+        '\nWOC_PATCH_ID=' + inmem.patchId(inmem.readRecord('carplay')) + '\nWOC_GUIDANCE_SOCKET=/run/waze-on-cluster/guidance.sock' +
+        '\nWOC_GUIDANCE_HOOK=cinemo\n');
     assert(fs.readFileSync(P.runPlan).equals(fs.readFileSync(P.plan)));
     assert.strictEqual(fs.readFileSync(P.result, 'utf8'), '');
     fs.writeFileSync(P.result, '{"v":1,"pid":7,"applied":true}\n');
     assert.strictEqual(inmem.arm('carplay', { preload: '/usr/lib/libschedconfig.so.1', user: 'cia_13002' }).already, true);
+    assert.strictEqual(inmem.result('carplay').pid, 7, 'a run\'s result is kept');
+    /* an env an earlier release wrote, without the guidance hook: armed
+     * again, its run's result kept */
+    fs.writeFileSync(P.env, env.replace(/WOC_GUIDANCE_[^\n]*\n/g, ''));
+    assert.strictEqual(inmem.armed('carplay'), false);
+    assert.deepStrictEqual(inmem.arm('carplay', { preload: '/usr/lib/libschedconfig.so.1', user: 'cia_13002' }), { armed: true });
+    assert.strictEqual(fs.readFileSync(P.env, 'utf8'), env);
     assert.strictEqual(inmem.result('carplay').pid, 7, 'a run\'s result is kept');
     assert(inmem.disarm('carplay') && !fs.existsSync(P.env) && !fs.existsSync(P.runPlan));
     assert.strictEqual(inmem.armed('carplay'), false);
@@ -160,7 +170,7 @@ function rec(bootId, extra) {
 function decide(r) { return new Promise((res) => r._decide(res)); }
 function state() { return JSON.parse(fs.readFileSync(process.env.WOC_RECOVERY_STATE, 'utf8')); }
 
-test('boot recovery arms an enabled patch, counts a crash of an armed start and turns a patch on trial off at 1, writing nothing to the file', async () => {
+test('boot recovery arms an enabled patch, counts a crash of an armed start and turns a patch on trial off at 3, writing nothing to the file', async () => {
     try { fs.unlinkSync(process.env.WOC_RECOVERY_STATE); } catch (e) {}
     const before = fs.statSync(T);
     let r = await decide(rec('boot-1'));
@@ -168,25 +178,27 @@ test('boot recovery arms an enabled patch, counts a crash of an armed start and 
     assert.strictEqual(r.inmem, true);
     assert(inmem.armed('carplay'), 'the next start is armed');
     assert.strictEqual(state().arm.inmem, true);
-    /* the armed start crashed: the watcher's count */
-    const st = state();
-    st.arm.crashes = 1;
-    fs.writeFileSync(process.env.WOC_RECOVERY_STATE, JSON.stringify(st));
-    inmem.disarm('carplay');   /* /run is empty at the next boot */
-    r = await decide(rec('boot-2'));
-    assert.strictEqual(r.action, 'restored');
+    /* each armed start crashed: the watcher's count */
+    for (const boot of ['boot-2', 'boot-3', 'boot-4']) {
+        const st = state();
+        st.arm.crashes = 1;
+        fs.writeFileSync(process.env.WOC_RECOVERY_STATE, JSON.stringify(st));
+        inmem.disarm('carplay');   /* /run is empty at the next boot */
+        r = await decide(rec(boot));
+        assert.strictEqual(r.action, boot === 'boot-4' ? 'restored' : 'armed', boot);
+    }
     assert(!fs.existsSync(P.env), 'not armed');
     const rc = inmem.readRecord('carplay');
     assert.strictEqual(rc.enabled, false);
     assert.strictEqual(rc.by, 'recovery');
     assert.strictEqual(fs.statSync(T).mtime.getTime(), before.mtime.getTime(), 'carplay untouched');
-    r = await decide(rec('boot-3'));
+    r = await decide(rec('boot-5'));
     assert.strictEqual(r.action, 'idle');
     assert(!fs.existsSync(P.env), 'the next boot runs stock too');
     await plan();
 }, true);
 
-test('a proven patch is turned off at 2; a healthy start between clears the count', async () => {
+test('a proven patch is turned off at 5; a healthy start between clears the count', async () => {
     try { fs.unlinkSync(process.env.WOC_RECOVERY_STATE); } catch (e) {}
     inmem.update('carplay', { proven: true, trial: false });
     assert.strictEqual(inmem.kind('carplay'), 'proven');
@@ -201,23 +213,24 @@ test('a proven patch is turned off at 2; a healthy start between clears the coun
     const st = state(); st.arm.confirmed = true; st.arm.ran = true; st.arm.clean = true; fs.writeFileSync(process.env.WOC_RECOVERY_STATE, JSON.stringify(st));
     r = await decide(rec('p-3'));
     assert.strictEqual(r.fails, 0, 'a healthy start clears it');
-    crashed();
-    r = await decide(rec('p-4'));
-    crashed();
-    r = await decide(rec('p-5'));
-    assert.strictEqual(r.action, 'restored');
-    assert.strictEqual(inmem.readRecord('carplay').fails, 2);
+    for (const boot of ['p-4', 'p-5', 'p-6', 'p-7', 'p-8']) {
+        crashed();
+        r = await decide(rec(boot));
+        assert.strictEqual(r.action, boot === 'p-8' ? 'restored' : 'armed', boot);
+    }
+    assert.strictEqual(inmem.readRecord('carplay').fails, 5);
     await plan();
 }, true);
 
-test('in memory, a healthy run clears the count only when it ended in order; a crash restart counts, an end with no record is unknown', () => {
+test('in memory, a healthy run clears the count unless a crash ended it: a restart record counts, a crash in recmgr\'s table makes it an end with no record', () => {
     const c = { fails: 0, unknown: 0 }, mem = { confirmed: true, inmem: true };
     const t = (count, arm, end) => { const r = recovery.tally(count, arm, end); return [r.fails, r.unknown]; };
     assert.deepStrictEqual(t(c, mem, { crash: false, orderly: true }), [0, 0], 'healthy, ended in order: cleared');
     assert.deepStrictEqual(t({ fails: 1, unknown: 1 }, mem, { crash: false, orderly: true }), [0, 0], 'a count before it cleared too');
     assert.deepStrictEqual(t(c, mem, { crash: true, orderly: false }), [1, 0], 'healthy, then a restart for a crash (a reset that beat the shutdown mark): one failure');
-    assert.deepStrictEqual(t(c, mem, { crash: false, orderly: false }), [0, 1], 'healthy, then no record at all: unknown');
-    assert.deepStrictEqual(t({ fails: 0, unknown: 1 }, mem, { crash: false, orderly: false }), [1, 0], 'the second such end in a row: one failure');
+    assert.deepStrictEqual(t({ fails: 1, unknown: 1 }, mem, { crash: false, orderly: false, mark: null }), [0, 0], 'healthy, then no record at all: cleared');
+    assert.deepStrictEqual(t(c, mem, { crash: false, orderly: false, mark: null, failure: true }), [0, 1], 'healthy, no record, a crash in recmgr\'s table: unknown');
+    assert.deepStrictEqual(t({ fails: 0, unknown: 1 }, mem, { crash: false, orderly: false, mark: null, failure: true }), [1, 0], 'the second such end in a row: one failure');
     assert.deepStrictEqual(t(c, { confirmed: true }, { crash: true, orderly: false }), [0, 0], 'a disk patch (aapd) keeps its rule: healthy clears');
     assert.deepStrictEqual(t(c, { confirmed: true }, { crash: false, orderly: false }), [0, 0], 'a disk patch: healthy clears with no record too');
 });
@@ -226,11 +239,9 @@ test('the same bytes written again (a new file): the record adopts it and boot r
     try { fs.unlinkSync(process.env.WOC_RECOVERY_STATE); } catch (e) {}
     inmem.disarm('carplay');
     const ino0 = fs.statSync(T).ino;
-    fs.unlinkSync(T);
-    fs.writeFileSync(T + '.new', fs.readFileSync(CARPLAY_BIN), { mode: 0o755 });
-    fs.writeFileSync(T + '.hold', '');   /* the new file takes another inode */
-    fs.renameSync(T + '.new', T);
-    fs.unlinkSync(T + '.hold');
+    fs.renameSync(T, T + '.old');   /* the old inode stays in use until the new file has its own */
+    fs.writeFileSync(T, fs.readFileSync(CARPLAY_BIN), { mode: 0o755 });
+    fs.unlinkSync(T + '.old');
     assert.strictEqual(inmem.current('carplay'), null, 'another inode: not described before it is adopted');
     assert.strictEqual(inmem.adopt('carplay'), true);
     assert(fs.statSync(T).ino !== ino0, 'the test wrote a new file');
@@ -274,11 +285,20 @@ test('woc-patch.sh off: the next start runs carplay as it ships, the record turn
 }, true);
 
 test('the patcher\'s refusals of a file are conflicts; a failure a later try may not meet is not', () => {
-    ['refusing: head unit: unknown variant is not supported', 'refusing: KI_KOMBI_VARIANT 9 is not the proven cluster coding (7); pass --unproven to patch it anyway',
+    ['refusing: head unit: unknown variant is not supported', 'refusing: not supported on this cluster (kombi ic_box_high; the map is made for high_4_1)',
         'refusing: variant: not found', 'in memory needs the pristine build on disk: variant edited',
-        'build 1234 (carplay 23.1) is not a proven build; pass --unproven to patch it anyway'].forEach((w) => assert.strictEqual(inmem.refusal(w), true, w));
-    ['cannot read /usr/bin/carplay: EIO: i/o error', 'refusing: the edited image does not verify (sink)', 'refusing: the plan does not reproduce the edited image (bytes differ)',
-        'refusing: the cluster coding cannot be read (/dev/shm/rawcodingdata unreadable); pass --unproven to patch it anyway'].forEach((w) => assert.strictEqual(inmem.refusal(w), false, w));
+        'refusing: the edited image does not verify (sink)', 'refusing: the plan does not reproduce the edited image (bytes differ)'].forEach((w) => assert.strictEqual(inmem.refusal(w), true, w));
+    ['cannot read /usr/bin/carplay: EIO: i/o error'].forEach((w) => assert.strictEqual(inmem.refusal(w), false, w));
+    assert.strictEqual(inmem.refusalConflict('refusing: the edited image does not verify (sink)'), 'not patchable: the edited image does not verify (sink)');
+    assert.strictEqual(inmem.refusalConflict('refusing: the plan does not reproduce the edited image (bytes differ)'), 'not patchable: the plan does not reproduce the edited image (bytes differ)');
+    /* each refusal as the conflict patchd reports, in the words the app maps */
+    [['refusing: variant: not found', 'not patchable: variant: not found'],
+     ['refusing: head unit: unknown variant is not supported', 'not supported on this car (head unit: unknown variant is not supported)'],
+     ['refusing: not supported on this car (kombi nicht_aktiv: no cluster display is coded)', 'not supported on this car (kombi nicht_aktiv: no cluster display is coded)'],
+     ['refusing: not supported on this cluster (kombi high_35up; the map is made for high_4_1)', 'not supported on this cluster (kombi high_35up; the map is made for high_4_1)'],
+     ['refusing: built in on this cluster (kombi ic_box_high: CarPlay and Android Auto stream the cluster map themselves)', 'built in on this cluster (kombi ic_box_high: CarPlay and Android Auto stream the cluster map themselves)'],
+     ['refusing: /etc/aapd.conf: no number SCREENS/KOMBI_DISPLAY/DIMENSIONS/12.3/SA_WIDTHPIXELS', 'aapd.conf not usable: no number SCREENS/KOMBI_DISPLAY/DIMENSIONS/12.3/SA_WIDTHPIXELS'],
+     ['in memory needs the pristine build on disk: variant edited', 'in memory needs the pristine build on disk: variant edited']].forEach((c) => assert.strictEqual(inmem.refusalConflict(c[0]), c[1], c[0]));
 });
 
 test('a plan armed by another version\'s library path is armed again (the env file only, the run\'s result kept); an arm that fails says why', async () => {

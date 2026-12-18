@@ -1,13 +1,13 @@
 {
   "id": "waze-on-cluster",
   "kind": "tool",
-  "version": "0.13.1",
+  "version": "0.16.9",
   "license": "GPL-3.0-or-later",
   "title": "Maps on cluster (HUD crop)",
   "description": "Runs the cluster map in the background, with the HUD map's bottom cut (hud_crop_bottom_pct). It replaces Maps on cluster's own service (the same id): remove that one first. It is controlled with the Maps on cluster app.",
   "requires": {
-    "mgu-deploy": "0.7.17",
-    "cluster-render": "0.5.3"
+    "mgu-deploy": "0.8.35",
+    "cluster-render": "0.9.2"
   },
   "uninstallable": true,
   "mguHmi": [
@@ -34,6 +34,26 @@
       "mode": "0755"
     },
     {
+      "path": "woc-aa-relays",
+      "from": "build/target/woc-aa-relays",
+      "mode": "0755"
+    },
+    {
+      "path": "woc-recovery",
+      "from": "build/target/woc-recovery",
+      "mode": "0755"
+    },
+    {
+      "path": "woc-journal",
+      "from": "build/target/woc-journal",
+      "mode": "0755"
+    },
+    {
+      "path": "THIRD_PARTY_NOTICES",
+      "from": "daemon/THIRD_PARTY_NOTICES",
+      "mode": "0644"
+    },
+    {
       "path": "waze-on-cluster.conf",
       "from": "waze-on-cluster.conf",
       "mode": "0644"
@@ -46,6 +66,11 @@
     {
       "path": "carplay_locate.js",
       "from": "patch/carplay_locate.js",
+      "mode": "0644"
+    },
+    {
+      "path": "safe_area.js",
+      "from": "patch/safe_area.js",
       "mode": "0644"
     },
     {
@@ -66,6 +91,11 @@
     {
       "path": "aapd_conf.js",
       "from": "patch/aapd_conf.js",
+      "mode": "0644"
+    },
+    {
+      "path": "coding.js",
+      "from": "patch/coding.js",
       "mode": "0644"
     },
     {
@@ -91,6 +121,11 @@
     {
       "path": "patch_record.js",
       "from": "patch/patch_record.js",
+      "mode": "0644"
+    },
+    {
+      "path": "patch_report.js",
+      "from": "patch/patch_report.js",
       "mode": "0644"
     },
     {
@@ -159,6 +194,11 @@
       "mode": "0644"
     },
     {
+      "path": "projection.js",
+      "from": "patch/projection.js",
+      "mode": "0644"
+    },
+    {
       "path": "group_dir.js",
       "from": "patch/group_dir.js",
       "mode": "0644"
@@ -171,6 +211,61 @@
     {
       "path": "LICENSE",
       "from": "LICENSE",
+      "mode": "0644"
+    },
+    {
+      "path": "LICENSE-Apache-2.0.txt",
+      "from": "LICENSES/Apache-2.0.txt",
+      "mode": "0644"
+    },
+    {
+      "path": "LICENSE-OFL-1.1.txt",
+      "from": "LICENSES/OFL-1.1.txt",
+      "mode": "0644"
+    },
+    {
+      "path": "fonts/card-ko.font",
+      "from": "fonts/card-ko.font",
+      "mode": "0644"
+    },
+    {
+      "path": "fonts/card-ja.font",
+      "from": "fonts/card-ja.font",
+      "mode": "0644"
+    },
+    {
+      "path": "fonts/card-zh-hans.font",
+      "from": "fonts/card-zh-hans.font",
+      "mode": "0644"
+    },
+    {
+      "path": "fonts/card-zh-hant.font",
+      "from": "fonts/card-zh-hant.font",
+      "mode": "0644"
+    },
+    {
+      "path": "fonts/card-he.font",
+      "from": "fonts/card-he.font",
+      "mode": "0644"
+    },
+    {
+      "path": "fonts/card-ar.font",
+      "from": "fonts/card-ar.font",
+      "mode": "0644"
+    },
+    {
+      "path": "fonts/card-th.font",
+      "from": "fonts/card-th.font",
+      "mode": "0644"
+    },
+    {
+      "path": "fonts/card-ka.font",
+      "from": "fonts/card-ka.font",
+      "mode": "0644"
+    },
+    {
+      "path": "fonts/card-hy.font",
+      "from": "fonts/card-hy.font",
       "mode": "0644"
     }
   ],
@@ -201,10 +296,6 @@
       "name": "waze-on-cluster-recovery.service",
       "from": "systemd/waze-on-cluster-recovery.service",
       "runsInSafeMode": true
-    },
-    {
-      "name": "waze-on-cluster-capture.service",
-      "from": "systemd/waze-on-cluster-capture.service"
     },
     {
       "name": "waze-on-cluster-journal.service",
@@ -253,10 +344,6 @@
       "target": "multi-user.target"
     },
     {
-      "unit": "waze-on-cluster-capture.service",
-      "target": "multi-user.target"
-    },
-    {
       "unit": "waze-on-cluster-journal.timer",
       "target": "timers.target"
     },
@@ -302,7 +389,6 @@
     "waze-on-cluster.service",
     "waze-on-cluster-patchd.service",
     "waze-on-cluster-recovery.service",
-    "waze-on-cluster-capture.service",
     "waze-on-cluster-journal.service"
   ]
 }

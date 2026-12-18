@@ -2,6 +2,85 @@
 
 ## Unreleased
 
+## 0.7.2
+
+While BMW's navigation guides a route of its own, the cluster and HUD maps
+are hidden and the status says **Hidden while BMW navigation guides**; they
+come back once the route ends. Needs the waze-on-cluster released with it.
+
+## 0.7.1
+
+While the turn card is on and the navigation guides with the map on the
+cluster, the cluster's central display area set to Off or Assisted Driving
+View leaves the card without manoeuvres; a line under **Show an example**
+then says what to set instead. Needs the waze-on-cluster released with
+it to show; with an older one there is no line.
+
+## 0.7.0
+
+**Turn card** (At the top, the default, Below the arrow or Off) draws the
+next manoeuvre, the arrival time and the time left over the cluster map,
+over Android Auto's only once you choose a place; **Show an example** shows
+one for 10 seconds. With CarPlay, Apple Maps, Google Maps, Waze and Yandex
+Maps put the car's arrow in the middle of the cluster map.
+Requires the waze-on-cluster released with it.
+
+## 0.6.21
+
+Starts sooner and uses less memory once the Store's deploy tool builds it with a fast start: half the code to load, and its first steps run side by side.
+
+## 0.6.20
+
+The app opens faster and uses less background CPU and memory by preparing the Logs QR code only when Logs is opened and backing off driver-profile checks when no user is signed in.
+
+## 0.6.19
+
+The app uses less background CPU and memory, loads translations only for the active language, and generates the Logs QR code faster.
+
+## 0.6.18
+
+The Status rows say Not supported only where the patch cannot be applied,
+and why: `Not supported on this head unit`, `Not supported — no cluster
+display`, `Not supported — this cluster`, or `Not supported — this
+CarPlay version` (`this Android Auto version`). A patch turned off with
+Remove patch reads `Removed`, a cluster that shows the map by itself
+`Built in`, and a failure `Failed — press Patch to try again` where Patch
+can retry it. Neither section offers Patch where it is not supported or
+built in.
+
+## 0.6.17
+
+With Own settings for this driver in use, the page loads the current
+driver's settings each time it opens and follows a driver change at once,
+and a Show on or HUD change is saved only for the driver in use, so it no
+longer ends up in another driver's settings and comes back a few seconds
+later. If the driver profile can't be read, these settings stay greyed and
+the page says `Driver profile can't be read`. Requires the next
+waze-on-cluster.
+
+## 0.6.16
+
+Android Auto: Patch, Remove patch, Zoom and Hide phone's turn card can be
+changed again while a change waits for the head-unit restart; one restart
+applies the last choice. The cluster map row stays on while Android Auto
+still runs its patch until that restart.
+
+## 0.6.15
+
+When boot recovery removes the Android Auto patch because Android Auto
+crashed with it, Android Auto's Status reads `Removed — Android Auto crashed`.
+
+## 0.6.14
+
+A Patch or Remove patch that fails shows the reason.
+
+## 0.6.13
+
+`Untested version` is gone from CarPlay's and Android Auto's Status: Maps
+on cluster patches every software version of the car it can check, and
+removes the patch by itself if the head unit then fails to start. Requires
+the next waze-on-cluster.
+
 ## 0.6.12
 
 The cluster's safe area is back to 504x368 at (286, 72); a smaller area made

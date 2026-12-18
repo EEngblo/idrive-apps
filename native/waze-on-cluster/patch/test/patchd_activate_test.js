@@ -18,8 +18,10 @@
  * An earlier patch beside another tool's change (foreign) is left as it is,
  * a conflict. A plan that cannot be made (an I/O error) leaves carplay
  * stock, the error in patchd's status, until the watcher plans it at the
- * next head-unit start. On a car coded otherwise an earlier release's patch
- * is put back as it ships. A stock build outside the proven list is left as
+ * next head-unit start. On a car coded KI_KOMBI_VARIANT 7, or whose coding
+ * cannot be read, an earlier release's patch is put back as it ships and
+ * planned in memory; on any other coding it is put back and nothing is
+ * planned (9 and 10 built in, 0 and the rest not supported). A stock build outside the proven list is left as
  * a conflict. Removal (deactivate) disarms the next start, deletes the plan
  * and its record, reverts an earlier release's patch left on disk and drops
  * our backup: a revert is pending only while the running carplay's memory
@@ -33,7 +35,7 @@
  * patchd refuses CarPlay's Patch button and the removal turns the patch
  * off; MID and HIGH F plan as HIGH. The first install on HIGH F applies the
  * patch again to an original 0.8.2's boot recovery restored. The cluster
- * coding: an install plans only on a car coded KI_KOMBI_VARIANT 7. The
+ * coding: an install plans on 7 or an unreadable coding only. The
  * pending marker is the world-readable JSON patchd and the app read. Runs
  * the real patchd.js and carplay_patch.js on a temporary copy, with a fake
  * /proc (carplay's process: its exe, maps and mem, carplay_proc.js), a fake
@@ -48,11 +50,12 @@
 var headUnit = require('./head_unit_env.js');   /* a HIGH head unit, coded KI_KOMBI_VARIANT 7, for every patcher and patchd this runs */
 var carplayProc = require('./carplay_proc.js');
 var earlier = require('./earlier_patcher.js');
+var watcher = require('./watcher.js');
 
 var fs = require('fs');
-var os = require('os');
 var net = require('net');
 var path = require('path');
+var tmp = require('./tmp.js');
 var cp = require('child_process');
 var crypto = require('crypto');
 
@@ -70,12 +73,7 @@ function ok(name, cond, detail) {
 if (!fs.existsSync(SRC)) { process.stdout.write('SKIP: set CARPLAY_BIN to a copy of the unit\'s /usr/bin/carplay (carplay 22.28.3)\n'); process.exit(0); }
 var SRCBUF = fs.readFileSync(SRC);
 
-var dir = fs.mkdtempSync(path.join(os.tmpdir(), 'woc-activate-'));
-var children = [];
-process.on('exit', function () {
-    children.forEach(function (c) { try { c.kill('SIGKILL'); } catch (e) {} });
-    try { cp.execFileSync('rm', ['-rf', dir]); } catch (e) {}
-});
+var dir = tmp.dir();
 
 var TGT = path.join(dir, 'carplay');
 var BAK = TGT + '.woc-orig';
@@ -124,9 +122,9 @@ fs.writeFileSync(path.join(BIN, 'systemctl'), '#!' + process.execPath + '\n' + [
     "fs.appendFileSync(" + JSON.stringify(CALLS) + ", 'systemctl ' + a.join(' ') + '\\n');",
     "if (a[0] !== 'show') process.exit(0);",
     "if (a.indexOf('Environment') >= 0) process.stdout.write('Environment=LD_PRELOAD=/usr/lib/libschedconfig.so.1\\n');",
-    "else if (a.indexOf('User') >= 0) process.stdout.write('User=cia_13002\\n');",
-    "else if (a.indexOf('DropInPaths') >= 0) process.stdout.write('DropInPaths=\\n');",
-    "else if (a.indexOf('MainPID') >= 0) { var p = fs.existsSync(path.join(" + JSON.stringify(PROC) + ", '4242')) ? 4242 : 0;",
+    "if (a.indexOf('User') >= 0) process.stdout.write('User=cia_13002\\n');",
+    "if (a.indexOf('DropInPaths') >= 0) process.stdout.write('DropInPaths=\\n');",
+    "if (a.indexOf('MainPID') >= 0) { var p = fs.existsSync(path.join(" + JSON.stringify(PROC) + ", '4242')) ? 4242 : 0;",
     "    process.stdout.write('MainPID=' + p + '\\nInvocationID=inv-' + p + '\\nExecMainStartTimestampMonotonic=5\\n'); }",
 ].join('\n') + '\n');
 fs.chmodSync(path.join(BIN, 'systemctl'), 0o755);
@@ -228,6 +226,25 @@ function fresh(buf) {
 /* The patch an earlier release's install wrote to the file (IC_HIGH, the
  * stock AVB sink), with our backup and its record. */
 function earlierPatch() { patcher(['apply', '--target', TGT, '--panel', 'high', '--coding', headUnit.CODING, '--yes']); }
+/* An earlier release's app patch `b` (carplay 22.28.3) with this version's
+ * bytes where they differ: the safe area 8x368 at (534,72), the ShowUI
+ * URL asking for the map alone and the cluster display's max FPS 30
+ * (PATCH.md, Edits 4, 6 and 7). */
+function asThisVersion(b) {
+    Buffer.from('0000000008000000', 'hex').copy(b, 0x20ca66); Buffer.from('7001000016024800', 'hex').copy(b, 0x20ca74);
+    Buffer.alloc(64).copy(b, 0x2908a0); b.write('mCinemoCarPlay->ShowUI(\0maps:/car/instrumentcluster/map', 0x2908a0, 'latin1');
+    Buffer.from('b81e0000006690', 'hex').copy(b, 0x207a24);
+    return b;
+}
+/* Whether the app as published up to 0.6.21 calls patchd's status ps
+ * outdated (its waze_cluster_control.js _outdated, word for word but for
+ * its SIZE and SAFE): an update of the tool alone must not trip it. */
+function publishedAppOutdated(ps) {
+    return !!((ps.mode && ps.mode !== 'avb') || (ps.panel && ps.panel !== 'high') ||
+        (ps.res && ps.res !== '1088x480') || (ps.safe && ps.safe !== '504x368+286+72') || ps.mapurl === 'no-eta');
+}
+/* carplay on disk replaced by `b`, as an earlier release's patch left it. */
+function putTarget(b) { fs.writeFileSync(TGT + '.older', b, { mode: 0o755 }); fs.renameSync(TGT + '.older', TGT); }
 
 /* patchd started (as at a head-unit start), and its first status. */
 function daemonStatus() { return daemonCommand(null, function (m) { return m.ev === 'status'; }); }
@@ -237,7 +254,6 @@ function daemonStatus() { return daemonCommand(null, function (m) { return m.ev 
 function daemonCommand(msg, done) {
     return new Promise(function (resolve, reject) {
         var d = cp.spawn(process.execPath, [PATCHD], { env: ENV, stdio: ['ignore', 'ignore', 'inherit'] });
-        children.push(d);
         var sock = path.join(SOCKDIR, 'patch.sock');
         var tries = 0;
         (function connect() {
@@ -286,7 +302,7 @@ async function main() {
     ok('fresh: nothing started, stopped, killed or rebooted', changes().length === 0, changes().join('; '));
     st = await daemonStatus();
     ok('fresh: patchd reports the pending apply', st.state === 'unknown' && st.pending === 'apply' &&
-        st.carplay === 'deferred' && !st.conflict && st.res === '1088x480' && st.mapurl === 'eta', JSON.stringify(st));
+        st.carplay === 'deferred' && !st.conflict && st.res === '1088x480' && st.mapurl === 'map', JSON.stringify(st));
 
     /* The install run again (a reinstall or a rollback's activate): nothing changes. */
     before = disk();
@@ -298,8 +314,10 @@ async function main() {
     /* The head-unit start: carplay's start is armed, its memory holds the plan. */
     ok('patched: the head-unit start runs the patch in memory', headUnitStart() === 'patched' && mem() === 'patched');
     st = await daemonStatus();
-    ok('patched: patchd reports patched, avb, high, the map URL with ETA, nothing pending', st.state === 'patched' && st.mode === 'avb' && st.panel === 'high' &&
-        st.mapurl === 'eta' && !st.pending && !st.carplay, JSON.stringify(st));
+    ok('patched: patchd reports patched, avb, high, the map alone, nothing pending', st.state === 'patched' && st.mode === 'avb' && st.panel === 'high' &&
+        st.mapurl === 'map' && !st.pending && !st.carplay, JSON.stringify(st));
+    ok('patched: the default safe area reported as none, which the published app (0.6.21) does not call outdated', st.safe === null && st.res === '1088x480' &&
+        !publishedAppOutdated(st), JSON.stringify(st));
     before = disk();
     r = hook('activate');
     ok('patched: activate changes nothing, asks for nothing', r.code === 0 && disk() === before && !r.result.reboot && marker() === null && armed(), JSON.stringify(r.result));
@@ -359,6 +377,8 @@ async function main() {
         !armed() && m.pending === 'revert' && m.carplay === 'deferred', JSON.stringify([m, rec()]));
     headUnitStart();
     ok('Remove patch: the next start runs carplay as it ships', mem() === 'stock');
+    st = await daemonStatus();
+    ok('Remove patch: patchd reports it removed by the user', st.state === 'original' && st.removed === 'user' && !st.pending, JSON.stringify(st));
     r = hook('activate');
     ok('reverted: activate leaves it off', r.code === 0 && disk() === sha(SRCBUF) && !r.result.reboot && !armed() && rec().enabled === false &&
         /turned off/.test(r.result.status), JSON.stringify(r.result));
@@ -399,27 +419,39 @@ async function main() {
     headUnitStart();
     before = disk();
     r = hook('activate');
-    ok('another tool\'s edit: a later install leaves it alone (modified by something else)', r.code === 0 && disk() === before && rec() === null &&
-        /modified by something else/.test(r.result.conflict || ''), JSON.stringify(r.result));
+    ok('another tool\'s edit away from the sites: a later install arms the patch in memory, the file untouched', r.code === 0 && disk() === before &&
+        !!rec() && rec().sha256 === before && !r.result.conflict, JSON.stringify(r.result));
 
     /* An earlier release's patch on disk, with our backup, carplay running
      * it: the file reverted from the backup, the backup dropped, the plan
-     * armed; the running carplay's memory holds the plan's bytes, so
-     * nothing is pending. */
+     * armed. As earlier releases wrote it (the safe area 504x368 at
+     * (286,72), the ShowUI URL with ETA) it is not the plan's bytes, so the
+     * plan waits for carplay's next start; with the plan's bytes the
+     * running carplay's memory holds the plan, so nothing is pending. */
     fresh(SRCBUF);
     earlierPatch();
     headUnitStart();
+    r = hook('activate');
+    ok('earlier release\'s patch as it wrote it: reverted from our backup, the backup dropped, the plan armed, pending', r.code === 0 && disk() === sha(SRCBUF) &&
+        !fs.existsSync(BAK) && armed() && rec().enabled === true && marker() && marker().action === 'apply' && mem() === 'mixed', JSON.stringify(r.result));
+    st = await daemonStatus();
+    ok('earlier release\'s patch as it wrote it: patchd reports the pending apply of the plan, its safe area and the map alone', st.pending === 'apply' &&
+        st.carplay === 'deferred' && st.safe === null && st.res === '1088x480' && st.mapurl === 'map', JSON.stringify(st));
+    fresh(SRCBUF);
+    earlierPatch();
+    putTarget(asThisVersion(fs.readFileSync(TGT)));
+    headUnitStart();
     patchedIno = ino(TGT);
     r = hook('activate');
-    ok('earlier release\'s patch: reverted from our backup, the backup dropped, the plan armed, nothing pending', r.code === 0 && disk() === sha(SRCBUF) &&
+    ok('earlier release\'s patch with the plan\'s bytes: reverted from our backup, the backup dropped, the plan armed, nothing pending', r.code === 0 && disk() === sha(SRCBUF) &&
         !fs.existsSync(BAK) && !fs.existsSync(TGT + '.woc-orig.json') && armed() && rec().enabled === true && marker() === null && !r.result.reboot,
         JSON.stringify(r.result));
-    ok('earlier release\'s patch: carplay\'s running file stays linked while it runs, / read-only', ino(RUNNING) === patchedIno && mem() === 'patched' && ro());
+    ok('earlier release\'s patch with the plan\'s bytes: carplay\'s running file stays linked while it runs, / read-only', ino(RUNNING) === patchedIno && mem() === 'patched' && ro());
     st = await daemonStatus();
-    ok('earlier release\'s patch: patchd reports patched, nothing pending', st.state === 'patched' && st.mode === 'avb' && !st.pending, JSON.stringify(st));
+    ok('earlier release\'s patch with the plan\'s bytes: patchd reports patched, nothing pending', st.state === 'patched' && st.mode === 'avb' && !st.pending, JSON.stringify(st));
     headUnitStart();
     st = await daemonStatus();
-    ok('earlier release\'s patch: after the start patchd removed the unused link, carplay runs the plan', !fs.existsSync(RUNNING) && mem() === 'patched' &&
+    ok('earlier release\'s patch with the plan\'s bytes: after the start patchd removed the unused link, carplay runs the plan', !fs.existsSync(RUNNING) && mem() === 'patched' &&
         st.state === 'patched' && ro(), JSON.stringify(st));
 
     /* An older patch of ours (before the resolution edit), with our backup:
@@ -439,7 +471,7 @@ async function main() {
     /* The patches 0.9.11-0.10.1 (the map URL alone) and 0.10.2-0.10.3 (the
      * URL with ETA alone) wrote, running: patchd reports each as needing the
      * Patch button; an update's activate reverts the file and arms the plan,
-     * pending, after which patchd reports the URLs with ETA; a removal
+     * pending, after which patchd reports the map alone; a removal
      * reverts each to the original. */
     var FULL = path.join(dir, 'full', 'carplay');
     fs.mkdirSync(path.dirname(FULL));
@@ -459,13 +491,14 @@ async function main() {
         fs.writeFileSync(TGT, relBuf);
         headUnitStart();
         st = await daemonStatus();
-        ok(what + ': patchd reports patched, the URLs needing the Patch button', st.state === 'patched' && st.mapurl === 'no-eta' && !st.pending, JSON.stringify(st));
+        ok(what + ': patchd reports patched, the URLs needing the Patch button', st.state === 'patched' && st.mapurl === 'outdated' && !st.pending, JSON.stringify(st));
         r = hook('activate');
         ok(what + ': activate reverts the file and arms the plan, pending', r.code === 0 && disk() === sha(SRCBUF) && !fs.existsSync(BAK) && armed() &&
             marker() && marker().action === 'apply', JSON.stringify(r.result));
         headUnitStart();
         st = await daemonStatus();
-        ok(what + ': after the start patchd reports the URLs with ETA', st.state === 'patched' && st.mapurl === 'eta' && !st.pending, JSON.stringify(st));
+        ok(what + ': after the start patchd reports the map alone, the default safe area as none: not outdated to the published app (0.6.21)',
+            st.state === 'patched' && st.mapurl === 'map' && st.safe === null && !st.pending && !publishedAppOutdated(st), JSON.stringify(st));
         fresh(SRCBUF);
         earlierPatch();
         fs.writeFileSync(TGT, relBuf);
@@ -522,6 +555,18 @@ async function main() {
     ok('boot recovery\'s restore: an install leaves the patch off, and says why', r.code === 0 && disk() === before && marker() === null && rec() === null &&
         /boot recovery removed the patch after 2 failed head-unit starts/.test(r.result.status || ''), JSON.stringify(r.result));
 
+    /* An earlier release's patch on disk the user turned off (the original,
+     * our backup beside it): patchd reports it removed by the user, and an
+     * install leaves it off. */
+    fresh(SRCBUF);
+    earlierPatch();
+    patcher(['revert', '--target', TGT, '--yes']);
+    ok('earlier release\'s Remove patch: the original, our backup beside it', disk() === sha(SRCBUF) && fs.existsSync(TGT + '.woc-orig'));
+    st = await daemonStatus();
+    ok('earlier release\'s Remove patch: patchd reports it removed by the user', st.state === 'original' && st.removed === 'user' && !st.recovered, JSON.stringify(st));
+    r = hook('activate');
+    ok('earlier release\'s Remove patch: an install leaves it off', r.code === 0 && disk() === sha(SRCBUF) && !armed() && /the patch was turned off/.test(r.result.status || ''), JSON.stringify(r.result));
+
     /* Boot recovery turned the patch in memory off at its threshold: patchd
      * reports it, and an install leaves it off. */
     fresh(SRCBUF);
@@ -535,6 +580,30 @@ async function main() {
     r = hook('activate');
     ok('boot recovery turned it off: an install leaves it off, and says why', r.code === 0 && !armed() && rec().enabled === false && marker() === null &&
         /boot recovery turned the patch off after 2 failed head-unit starts/.test(r.result.status || ''), JSON.stringify(r.result));
+
+    /* A firmware update replaces carplay (another inode and modification
+     * time) after the patch was turned off: Remove patch's choice holds for
+     * the new carplay too; boot recovery's held only for the file it turned
+     * off, so the new one is planned again, on trial. */
+    function newCarplay() {
+        fs.writeFileSync(TGT + '.fw', SRCBUF, { mode: 0o755 });
+        var t = new Date(Date.now() + 3600000);
+        fs.utimesSync(TGT + '.fw', t, t);
+        fs.renameSync(TGT + '.fw', TGT);
+    }
+    [['user', function (x) { return x.code === 0 && !armed() && rec().enabled === false && rec().by === 'user' && /the patch was turned off/.test(x.result.status || ''); }],
+     ['recovery', function (x) { return x.code === 0 && rec().enabled === true && rec().trial === true && !x.result.conflict && /map patch armed/.test(x.result.status || ''); }]].forEach(function (c) {
+        fresh(SRCBUF);
+        hook('activate');
+        headUnitStart();
+        inmem.disarm('carplay');
+        inmem.disable('carplay', c[0] === 'user' ? { by: 'user' } : { by: 'recovery', fails: 2, why: 'boot' });
+        var oldIno = ino(TGT);
+        newCarplay();
+        r = hook('activate');
+        ok('turned off by ' + c[0] + ', then a firmware update replaced carplay: an install ' + (c[0] === 'user' ? 'leaves it off' : 'plans it again on trial'),
+            ino(TGT) !== oldIno && c[1](r), JSON.stringify([r.result, rec()]));
+    });
 
     /* A write window cut short between keeping the link and the patcher's
      * rename leaves a link that is carplay's own file: patchd removes it as
@@ -574,6 +643,12 @@ async function main() {
         /variant: slot 0 handler not a store$/.test(r.result.conflict || '') && !r.result.reboot, JSON.stringify(r.result));
     r = hook('deactivate');
     ok('unpatchable binary: deactivate leaves it, exit 0', r.code === 0 && disk() === sha(unknown), JSON.stringify(r.result));
+    /* On a car coded 9 or 10 the coding comes first: built in, not this build. */
+    headUnit.coding(9);
+    st = await daemonStatus();
+    ok('unpatchable binary on a car coded 9: patchd reports it built in', st.conflict === 'built in on this cluster (kombi ic_box_high: CarPlay and Android Auto stream the cluster map themselves)',
+        JSON.stringify(st));
+    headUnit.coding(7);
 
     /* What an older release patched where the locator now refuses a site
      * (with its backup and record): activate leaves it, a conflict; the
@@ -597,21 +672,29 @@ async function main() {
         });
     }
 
-    /* A build outside the proven list with every site stock: a fresh install
-     * leaves it, a conflict; CarPlay's Patch button plans it (unproven), and
-     * an install keeps that plan armed. An earlier release's Patch button
-     * patch of it on disk, with our backup, stays the patch: an install
-     * neither loses it nor leaves it unarmed. */
+    /* A build no list names, with every site stock: a fresh install arms it
+     * as any other, on trial, no conflict; Remove patch keeps it off across
+     * an install; CarPlay's Patch button plans it again, and an install
+     * keeps that plan armed. An earlier release's Patch button patch of it
+     * on disk, with our backup, stays the patch: an install neither loses
+     * it nor leaves it unarmed. */
     var other = Buffer.from(SRCBUF);
     other[other.indexOf(Buffer.from('5de62156575d737391ea42254e778a97dbbb51f8', 'hex'))] ^= 0xff;
     Buffer.from('e900000000', 'hex').copy(other, 0x9f9a0);
     fresh(other);
     r = hook('activate');
-    ok('another build: activate leaves it, conflict, exit 0', r.code === 0 && disk() === sha(other) && !marker() && rec() === null &&
-        r.result.conflict === 'untested carplay build' && !r.result.reboot && ro(), JSON.stringify(r.result));
+    ok('another build: activate arms it on trial, no conflict, pending, exit 0', r.code === 0 && disk() === sha(other) && marker() && marker().action === 'apply' &&
+        !!rec() && rec().enabled === true && rec().trial === true && rec().proven === false && rec().args.indexOf('--unproven') < 0 && armed() &&
+        !r.result.conflict && /map patch armed in memory/.test(r.result.status) && ro(), JSON.stringify([r.result, rec()]));
+    m = await button({ cmd: 'revert' });
+    ok('another build: Remove patch turns it off', !!rec() && rec().enabled === false && rec().by === 'user' && !armed(), JSON.stringify([m, rec()]));
+    headUnitStart();
+    r = hook('activate');
+    ok('another build: an install keeps a patch the user turned off off', r.code === 0 && /the patch was turned off/.test(r.result.status) &&
+        rec().enabled === false && !armed() && disk() === sha(other), JSON.stringify(r.result));
     m = await button({ cmd: 'apply', panel: 'mid', mode: 'avb' });
-    ok('another build: CarPlay\'s Patch button plans it unproven, pending', m.pending === 'apply' && !!rec() && rec().enabled === true && rec().proven === false &&
-        rec().trial === false && armed(), JSON.stringify([m, rec()]));
+    ok('another build: CarPlay\'s Patch button plans it again, pending', m.pending === 'apply' && !!rec() && rec().enabled === true && rec().proven === false &&
+        armed(), JSON.stringify([m, rec()]));
     headUnitStart();
     r = hook('activate');
     ok('another build CarPlay\'s Patch button planned: an install keeps it armed, nothing pending', r.code === 0 && armed() && !!inmem.current('carplay') &&
@@ -649,14 +732,35 @@ async function main() {
     ok('another build patched, no backup: deactivate refused, exit 1, the reason named, nothing written', r.code === 1 && disk() === stillPatched &&
         /^CarPlay not undone \([\s\S]*cannot revert/.test(r.result.status || '') && /the tool stays to guard it$/.test(r.result.status), JSON.stringify(r.result));
 
-    /* The pristine build with another tool's in-place edit and no backup of
-     * ours: modified by something else. */
-    var elsewhere = Buffer.from(SRCBUF);
-    Buffer.from('e900000000', 'hex').copy(elsewhere, 0x9f9a0);
-    fresh(elsewhere);
-    r = hook('activate');
-    ok('modified elsewhere: left alone, conflict, exit 0', r.code === 0 && disk() === sha(elsewhere) && rec() === null &&
-        /modified by something else/.test(r.result.conflict || ''), JSON.stringify(r.result));
+    /* carplay 22.28.3 with another tool's in-place code edit away from the
+     * sites, or other bytes no segment loads (another firmware image's
+     * .gnu_debuglink), and no backup of ours: every site verifies, so the
+     * install arms the patch in memory, on trial, the file untouched. */
+    [['a code edit away from the sites', function (b) { Buffer.from('e900000000', 'hex').copy(b, 0x9f9a0); }],
+     ['another .gnu_debuglink CRC', function (b) { b[0x352448] ^= 0x5a; }]].forEach(function (m) {
+        var elsewhere = Buffer.from(SRCBUF);
+        m[1](elsewhere);
+        fresh(elsewhere);
+        r = hook('activate');
+        ok(m[0] + ': armed in memory on trial, the file untouched, exit 0', r.code === 0 && disk() === sha(elsewhere) && !!rec() &&
+            rec().sha256 === sha(elsewhere) && rec().trial === true && !r.result.conflict, JSON.stringify(r.result));
+    });
+
+    /* Geometry immediates the classifier reads as stock holding other bytes
+     * than the shipped file: this tool's safe area over a stock geometry (the
+     * file reported in #245, another tool's restore of its own backup), and
+     * another physical size. The locator's checks decide: armed in memory on
+     * trial, the file untouched, no conflict. */
+    [['this tool\'s safe area over a stock geometry', function (b) {
+        Buffer.from('00000000f8010000', 'hex').copy(b, 0x20ca66); Buffer.from('700100001e014800', 'hex').copy(b, 0x20ca74); }],
+     ['another physical size', function (b) { b[0x20ca36] ^= 0x01; }]].forEach(function (m) {
+        var atSite = Buffer.from(SRCBUF);
+        m[1](atSite);
+        fresh(atSite);
+        r = hook('activate');
+        ok(m[0] + ': armed in memory on trial, the file untouched, no conflict, exit 0', r.code === 0 && disk() === sha(atSite) && !!rec() &&
+            rec().sha256 === sha(atSite) && rec().trial === true && !r.result.conflict, JSON.stringify(r.result));
+    });
 
     /* carplay.service started through another program (another tool's
      * drop-in): the install does not plan the patch; an environment-only
@@ -707,6 +811,20 @@ async function main() {
             rec() === null && !armed() && marker() === null && !r.result.reboot && r.result.conflict === c[2] && ro(), JSON.stringify(r.result));
         headUnit.set(headUnit.HIGH);
     });
+    /* Head-unit software with vsomeip 2 only: the same refusal. */
+    var NO3 = 'not supported on this car (head unit: software without vsomeip 3 is not supported (no libvsomeip3.so.3))';
+    fresh(SRCBUF);
+    headUnit.vsomeip3(false);
+    r = hook('activate');
+    ok('no libvsomeip3: activate plans nothing, no backup, no marker, conflict', r.code === 0 && disk() === sha(SRCBUF) && !fs.existsSync(BAK) &&
+        rec() === null && !armed() && marker() === null && !r.result.reboot && r.result.conflict === NO3 && ro(),
+        JSON.stringify(r.result));
+    st = await daemonStatus();
+    ok('no libvsomeip3: patchd reports the original and the conflict', st.state === 'original' && st.conflict === NO3, JSON.stringify(st));
+    m = await daemonCommand({ cmd: 'apply', panel: 'high', mode: 'avb' }, function (x) { return x.ev === 'refused'; });
+    ok('no libvsomeip3: patchd refuses CarPlay\'s Patch button, nothing planned', m.reason === NO3.slice('not supported on this car ('.length, -1) &&
+        disk() === sha(SRCBUF) && rec() === null && marker() === null && ro(), JSON.stringify(m));
+    headUnit.vsomeip3(true);
     [['MID', headUnit.MID], ['HIGH F', headUnit.HIGHF]].forEach(function (v) {
         fresh(SRCBUF);
         headUnit.set(v[1]);
@@ -784,10 +902,10 @@ async function main() {
      * KI_KOMBI_VARIANT 7, and its first patch there is on trial (unproven
      * until boot recovery's watcher sees it run healthy). An earlier
      * release's patch it migrates is on trial too, whatever that release
-     * recorded: the plan has not run here. On another coding, or one that
-     * cannot be read, it plans nothing and reports the conflict the app
-     * shows, also on HIGH F over 0.8.2's restore; a patch CarPlay's Patch
-     * button planned there is left as it is. */
+     * recorded: the plan has not run here. A coding that cannot be read is
+     * planned as 7; on any other coding it plans nothing, drops a plan of
+     * ours and reports the conflict the app shows, also on HIGH F over
+     * 0.8.2's restore. */
     var record = require('../patch_record.js');
     function trial() { var x = rec(); return x ? { enabled: x.enabled, proven: x.proven, trial: x.trial } : null; }
     var TRIAL = JSON.stringify({ enabled: true, proven: false, trial: true });
@@ -820,7 +938,7 @@ async function main() {
         edits.forEach(function (e) { current.copy(b, e[0], e[0], e[0] + e[1]); });
         return earlierRelease(b);
     }
-    r = earlierRelease(current);
+    r = earlierRelease(asThisVersion(Buffer.from(current)));
     ok('migration: this version\'s patch recorded proven by an earlier release: reverted, the plan proven (the car ran these bytes healthy), nothing pending',
         r.code === 0 && !r.result.reboot && disk() === sha(SRCBUF) && JSON.stringify(trial()) === JSON.stringify({ enabled: true, proven: true, trial: false }) &&
         marker() === null, JSON.stringify([r.result, trial()]));
@@ -856,7 +974,8 @@ async function main() {
     })();
     /* The safe area 0.10.6 wrote (476x306 at 306,72), in place of this version's. */
     function safe0106(b) { Buffer.from('00000000dc010000', 'hex').copy(b, 0x20ca66); Buffer.from('3201000032014800', 'hex').copy(b, 0x20ca74); return b; }
-    var olderPatches = [['an older patch with the URL edits and the stock geometry', function () { return olderRelease(URLS); }],
+    var olderPatches = [['the patch 0.10.4-0.10.12 wrote (the safe area 504x368, the ShowUI URL with ETA)', function () { return earlierRelease(Buffer.from(current)); }],
+        ['an older patch with the URL edits and the stock geometry', function () { return olderRelease(URLS); }],
         ['0.10.6\'s patch', function () { return earlierRelease(safe0106(Buffer.from(current))); }],
         ['a patch without the URL edits', function () { return olderRelease(RES); }],
         ['0.9.11\'s patch', function () { return olderRelease(RES.concat(URLS.slice(0, 2))); }]];
@@ -900,8 +1019,8 @@ async function main() {
     fs.unlinkSync(path.join(blocked, 'keep'));
     fs.rmdirSync(blocked);
     headUnitStart();
-    var watcherProc = cp.spawn(process.execPath, [path.join(__dirname, '..', 'recovery.js')], { env: Object.assign({}, ENV, { WOC_RECOVERY_TICK_MS: '100' }), stdio: 'ignore' });
-    children.push(watcherProc);
+    var wc = watcher.command(Object.assign({}, ENV, { WOC_RECOVERY_TICK_MS: '100' }));
+    var watcherProc = cp.spawn(wc.file, wc.args, { env: wc.env, stdio: 'ignore' });
     /* Planned, and its count started afresh (the watcher resets it once the plan is written). */
     function replanned() {
         var x = rec(), c = null;
@@ -936,11 +1055,11 @@ async function main() {
     ok('a patch in carplay\'s file at the boot step: put back as it ships before carplay starts, planned there and that start armed',
         bootStep.status === 0 && /in-memory patch planned/.test(bootStep.stdout) && /carplay boot check: armed/.test(bootStep.stdout) && disk() === sha(SRCBUF) &&
         armed() && !!toPlan && toPlan.enabled === true && !toPlan.needsPlan && !!inmem.current('carplay') &&
-        JSON.stringify(toPlan.args) === JSON.stringify(['--panel', 'high', '--coding', headUnit.CODING]) && ro(),
+        JSON.stringify(toPlan.args) === JSON.stringify(['--panel', 'high']) && ro(),
         JSON.stringify([bootStep.stdout.slice(-600), toPlan]));
     runs(TGT);
-    var watcher2 = cp.spawn(process.execPath, [path.join(__dirname, '..', 'recovery.js')], { env: Object.assign({}, ENV, { WOC_RECOVERY_TICK_MS: '100' }), stdio: 'ignore' });
-    children.push(watcher2);
+    var wc2 = watcher.command(Object.assign({}, ENV, { WOC_RECOVERY_TICK_MS: '100' }));
+    var watcher2 = cp.spawn(wc2.file, wc2.args, { env: wc2.env, stdio: 'ignore' });
     for (var wt2 = Date.now(); Date.now() - wt2 < 20000 && !(replanned() && armed());) await new Promise(function (res) { setTimeout(res, 50); });
     watcher2.kill('SIGTERM');
     await new Promise(function (res) { if (watcher2.exitCode !== null || watcher2.signalCode !== null) res(); else watcher2.on('exit', res); });
@@ -948,27 +1067,27 @@ async function main() {
         replanned() && !!inmem.current('carplay') && armed() && disk() === sha(SRCBUF), JSON.stringify(rec()));
     noInmem();
 
-    var CODINGS = [['coding 9', 9, undefined, 'not supported on this car (KI_KOMBI_VARIANT 9)'],
-        ['invalid coding flags', 7, 0x0b, 'cluster coding unreadable'], ['no coding', null, undefined, 'cluster coding unreadable']];
+    /* A coding that cannot be read: the install plans it by itself as on a
+     * car coded 7, pending, on trial, no conflict; the removal turns it off;
+     * HIGH F restored by 0.8.2 is applied again as on a car coded 7. */
+    var CODINGS = [['invalid coding flags', 7, 0x0b, null], ['no coding', null, undefined, null]];
     for (var k = 0; k < CODINGS.length; k++) {
         var c = CODINGS[k];
         fresh(SRCBUF);
         headUnit.coding(c[1], c[2]);
         r = hook('activate');
-        ok(c[0] + ': the install plans nothing, no marker, the conflict', r.code === 0 && disk() === sha(SRCBUF) && !fs.existsSync(BAK) &&
-            marker() === null && !r.result.reboot && r.result.conflict === c[3] && rec() === null && !armed() && ro(), JSON.stringify(r.result));
+        var cm = rec();
+        ok(c[0] + ': the install plans it, pending, on trial, no conflict' + (c[3] ? ', with ' + c[3] : ''), r.code === 0 && disk() === sha(SRCBUF) && !fs.existsSync(BAK) &&
+            marker() && marker().action === 'apply' && !r.result.conflict && /map patch armed in memory/.test(r.result.status || '') && JSON.stringify(trial()) === TRIAL &&
+            armed() && ro() && cm.coding === 'unreadable', JSON.stringify([r.result, trial(), cm && cm.coding]));
         st = await daemonStatus();
-        ok(c[0] + ': patchd reports the original and the conflict', st.state === 'original' && st.conflict === c[3], JSON.stringify(st));
-        /* CarPlay's Patch button (patchd plans with --unproven). */
-        await button({ cmd: 'apply', panel: 'high', mode: 'avb' });
+        ok(c[0] + ': patchd reports it patched after the restart, no conflict', st.pending === 'apply' && !st.conflict, JSON.stringify(st));
         headUnitStart();
-        var buttonRec = JSON.stringify(c[1] === 9 ? { enabled: true, proven: false, trial: false } : { enabled: true, proven: false, trial: true });
-        ok(c[0] + ': CarPlay\'s Patch button plans it (' + (c[1] === 9 ? 'unproven' : 'on trial') + ')', JSON.stringify(trial()) === buttonRec && mem() === 'patched',
-            JSON.stringify(trial()));
-        before = fs.readFileSync(IP.record, 'utf8');
+        ok(c[0] + ': the next start runs it', mem() === 'patched', mem());
+        var was = rec();
         r = hook('activate');
-        ok(c[0] + ': the install leaves the Patch button\'s plan and its record', r.code === 0 && fs.readFileSync(IP.record, 'utf8') === before && armed() &&
-            marker() === null && r.result.conflict === c[3], JSON.stringify([r.result, trial()]));
+        ok(c[0] + ': the next install keeps the plan, on trial, nothing pending', r.code === 0 && rec().planSha256 === was.planSha256 && JSON.stringify(trial()) === TRIAL &&
+            armed() && marker() === null && !r.result.conflict, JSON.stringify([r.result, trial()]));
         r = hook('deactivate');
         ok(c[0] + ': the removal turns it off as ever', r.code === 0 && disk() === sha(SRCBUF) && rec() === null && !armed() && marker() && marker().action === 'revert' && ro(),
             JSON.stringify(r.result));
@@ -977,20 +1096,56 @@ async function main() {
         ok(c[0] + ', HIGH F restored by 0.8.2: the original with our trusted backup', disk() === sha(SRCBUF) && fs.existsSync(BAK) && marker() === null);
         headUnit.coding(c[1], c[2]);
         r = hook('activate');
-        ok(c[0] + ', HIGH F restored by 0.8.2: the re-apply plans nothing, the conflict, left for the next install', r.code === 0 && disk() === sha(SRCBUF) &&
-            marker() === null && !armed() && !r.result.reset && r.result.conflict === c[3] && !fs.existsSync(MARK), JSON.stringify(r.result));
-        headUnit.coding(7);
-        r = hook('activate');
-        ok(c[0] + ', HIGH F restored by 0.8.2: coded 7 again, the next install applies it, on trial', r.code === 0 && r.result.reset === true &&
+        ok(c[0] + ', HIGH F restored by 0.8.2: the install applies it, on trial', r.code === 0 && r.result.reset === true &&
             marker() && marker().action === 'apply' && JSON.stringify(trial()) === TRIAL, JSON.stringify([r.result, trial()]));
         try { fs.unlinkSync(MARK); } catch (e) {}
         headUnit.set(headUnit.HIGH);
+        headUnit.coding(7);
+    }
+    /* A car coded with no cluster display or another cluster: the install
+     * plans nothing, the conflict; patchd says not supported. A plan made
+     * for 7 goes once the car reads another coding. */
+    var NOT = function (v) { return v === 0 ? 'not supported on this car (kombi nicht_aktiv: no cluster display is coded)'
+        : v === 9 || v === 10 ? 'built in on this cluster (kombi ' + headUnit.NAMES[v] + ': CarPlay and Android Auto stream the cluster map themselves)'
+        : 'not supported on this cluster (kombi ' + headUnit.NAMES[v] + '; the map is made for high_4_1)'; };
+    for (var v of [0, 9, 10, 1, 2]) {
+        fresh(SRCBUF);
+        headUnit.coding(v);
+        r = hook('activate');
+        ok('coding ' + v + ': the install plans nothing, no marker, not supported', r.code === 0 && disk() === sha(SRCBUF) && marker() === null && !r.result.reboot &&
+            r.result.conflict === NOT(v) && rec() === null && !armed() && ro(), JSON.stringify(r.result));
+        st = await daemonStatus();
+        ok('coding ' + v + ': patchd reports the original and not supported', st.state === 'original' && st.conflict === NOT(v), JSON.stringify(st));
+    }
+    headUnit.coding(7);
+    fresh(SRCBUF);
+    hook('activate');
+    headUnitStart();
+    ok('recoded: a plan made for 7, running', rec().coding === 7 && armed() && mem() === 'patched', JSON.stringify(rec()));
+    headUnit.coding(1);
+    st = await daemonStatus();
+    ok('recoded 1: patchd reports the patch running and not supported', st.state === 'patched' && st.conflict === NOT(1), JSON.stringify(st));
+    r = hook('activate');
+    ok('recoded 1: the install drops the plan, nothing armed, not supported', r.code === 0 && rec() === null && !armed() && r.result.conflict === NOT(1) && ro(), JSON.stringify(r.result));
+    headUnit.coding(7);
+    for (var bv of [9, 10]) {
+        fresh(SRCBUF);
+        hook('activate');
+        headUnitStart();
+        headUnit.coding(bv);
+        st = await daemonStatus();
+        ok('recoded ' + bv + ' under a patch made for 7: patchd reports it built in', st.conflict === NOT(bv), JSON.stringify(st));
+        r = hook('activate');
+        ok('recoded ' + bv + ': the install drops the plan, nothing armed, built in', r.code === 0 && rec() === null && !armed() && r.result.conflict === NOT(bv) && ro(), JSON.stringify(r.result));
+        headUnit.coding(7);
     }
 
-    /* A car coded otherwise on which an earlier release's install wrote the
-     * patch to the file: an install puts carplay back as it ships, drops our
-     * backup and plans nothing (the conflict), whether that patch has
-     * started or not; / read-only after. A remount that fails leaves carplay
+    /* An earlier release's patch of the file on a car coded otherwise
+     * (its install's, recorded proven or on trial, or CarPlay's Patch
+     * button's, unproven): put back as it ships, our backup dropped, nothing
+     * planned, the coding's conflict; / read-only after. Beside a
+     * carplay.service that starts another program, on a car coded 7, it is
+     * put back and nothing is planned. A remount that fails leaves carplay
      * as it was and exits non-zero. */
     function drec() { var x = record.current(TGT); return x ? { patched: x.patched, proven: x.proven, trial: x.trial } : null; }
     function earlierOnDisk(started, pending) {
@@ -1003,14 +1158,30 @@ async function main() {
         record.write(TGT, { patched: true, proven: true });
         if (started) headUnitStart();
     }
-    [['its apply pending', false, true], ['carplay running the file it replaced, no marker', false, false], ['started', true, false]].forEach(function (c) {
-        earlierOnDisk(c[1], c[2]);
-        headUnit.coding(9);
-        r = hook('activate');
-        ok('coding 9, an earlier release\'s patch on disk (' + c[0] + '): put back as it ships, the backup dropped, nothing armed, the conflict, / read-only',
-            r.code === 0 && disk() === sha(SRCBUF) && !fs.existsSync(BAK) && rec() === null && !armed() &&
-            r.result.conflict === 'not supported on this car (KI_KOMBI_VARIANT 9)' && /put back as it ships/.test(r.result.status || '') && ro(), JSON.stringify([r.result, drec()]));
+    [['its apply pending', false, true, { patched: true, proven: true }], ['carplay running the file it replaced, no marker', false, false, { patched: true, proven: true }],
+     ['started', true, false, { patched: true, proven: true }], ['the Patch button\'s, started', true, false, { patched: true, proven: false }],
+     ['an install\'s on trial', true, false, { patched: true, proven: false, trial: true }]].forEach(function (c) {
+        [9, 10, 1].forEach(function (v) {
+            earlierOnDisk(c[1], c[2]);
+            record.write(TGT, c[3]);
+            headUnit.coding(v);
+            r = hook('activate');
+            var m = rec();
+            ok('coding ' + v + ', an earlier release\'s patch on disk (' + c[0] + '): put back as it ships (' + (v === 1 ? 'not supported' : 'the cluster\'s own map takes over') +
+                '), the backup dropped, nothing planned, / read-only',
+                r.code === 0 && disk() === sha(SRCBUF) && !fs.existsSync(BAK) && m === null && !armed() && r.result.conflict === NOT(v) && /put back as it ships/.test(r.result.status || '') && ro(),
+                JSON.stringify([r.result, m]));
+            hook('deactivate');
+        });
     });
+    earlierOnDisk(true, false);
+    fs.mkdirSync(path.join(UNITS, 'carplay.service.d'), { recursive: true });
+    fs.writeFileSync(dropin, '[Service]\nExecStart=\nExecStart=/bin/sh -c \'exec /var/opt/other/carplay "$$@"\' -- -c /etc/cinemo/cinemo_options.xml\n');
+    r = hook('activate');
+    fs.unlinkSync(dropin);
+    ok('an earlier release\'s patch, carplay.service starting another program: put back as it ships, nothing armed, the conflict', r.code === 0 &&
+        disk() === sha(SRCBUF) && rec() === null && !armed() && /carplay\.service starts \/bin\/sh/.test(r.result.conflict || '') && /put back as it ships/.test(r.result.status || ''),
+        JSON.stringify([r.result, drec()]));
     earlierOnDisk(false, true);
     before = disk();
     headUnit.coding(9);
@@ -1018,8 +1189,47 @@ async function main() {
     r = hook('activate');
     fs.unlinkSync(RW_FAILS);
     ok('coding 9, / cannot be remounted: carplay and our backup as they were, exit 1, the reason named', r.code === 1 && disk() === before && fs.existsSync(BAK) &&
-        /putting carplay back failed/.test(r.result.status || ''), JSON.stringify([r.result, drec()]));
+        /remount/.test(r.result.status || ''), JSON.stringify([r.result, drec()]));
     headUnit.coding(7);
+
+    /* An earlier release's patch on disk, then a car software update put
+     * another build of carplay in place (its build-id differs) beside our
+     * backup: patchd reports it not patched, neither removed nor changed by
+     * another tool; the install drops the backup of the build no longer
+     * there, leaves the new carplay as it is and plans it. A file it cannot
+     * tell from another tool's change (the same build-id, bytes appended):
+     * the conflict, nothing dropped or planned. */
+    var LOC = require('../carplay_locate.js'), id = LOC.buildId(SRCBUF), at = SRCBUF.indexOf(Buffer.from(id, 'hex'));
+    var NEWER = Buffer.from(SRCBUF);
+    NEWER[at + 19] ^= 0xff;
+    function updated(buf) {
+        fresh(SRCBUF);
+        earlierPatch();
+        fs.writeFileSync(TGT + '.fw', buf, { mode: 0o755 });
+        fs.renameSync(TGT + '.fw', TGT);
+        headUnitStart();   /* the update is in place when carplay starts */
+    }
+    updated(NEWER);
+    st = await daemonStatus();
+    ok('a car software update beside our backup: patchd reports it not patched, no conflict, not removed', st.state === 'original' && !st.conflict && !st.removed &&
+        fs.existsSync(BAK), JSON.stringify(st));
+    r = hook('activate');
+    ok('a car software update beside our backup: the install drops the backup, leaves carplay as it is and plans it', r.code === 0 && fs.readFileSync(TGT).equals(NEWER) &&
+        !fs.existsSync(BAK) && !!rec() && rec().enabled === true && armed() && !r.result.conflict && /map patch armed in memory/.test(r.result.status || '') && ro() &&
+        !!marker() && marker().action === 'apply', JSON.stringify([r.result, marker(), ro()]));
+    hook('deactivate');
+    var NOID = Buffer.concat([SRCBUF, Buffer.from('appended')]);
+    updated(NOID);
+    var noidOther = /^restorable:\s+no \(another build: (.*)\)$/m.exec(cp.execFileSync(process.execPath, [PATCHER, 'status', '--target', TGT], { encoding: 'utf8' }) || '');
+    if (noidOther && noidOther[1] !== LOC.BUILD_ID_DIFFERS) {
+        st = await daemonStatus();
+        ok('another build it cannot tell from a change (' + noidOther[1] + '): the conflict', st.conflict === 'carplay is another build than our backup', JSON.stringify(st));
+        r = hook('activate');
+        ok('another build it cannot tell from a change: the install leaves it and our backup, nothing planned', r.code === 0 && fs.readFileSync(TGT).equals(NOID) &&
+            fs.existsSync(BAK) && rec() === null && r.result.conflict === 'carplay is another build than our backup', JSON.stringify(r.result));
+    } else ok('another build it cannot tell from a change: set up', false, noidOther && noidOther[1]);
+    hook('deactivate');
+    fresh(SRCBUF);
 
     ok('never a systemctl start, stop or restart, a kill or a reboot', changes().length === 0, changes().join('; '));
 }
